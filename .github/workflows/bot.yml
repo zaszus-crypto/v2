@@ -1,0 +1,78 @@
+name: XAUUSD Signal Bot (UTC)
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "Mode eksekusi XAUUSD: BOTH, SCALPING, atau SWING"
+        required: false
+        default: "BOTH"
+        type: choice
+        options:
+          - BOTH
+          - SCALPING
+          - SWING
+
+permissions:
+  contents: read
+
+jobs:
+  xauusd-signal-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore SQLite DB & backtest chart from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            trading_signals.db
+            backtest_performance.png
+          key: xauusd-bot-state-${{ github.run_id }}
+          restore-keys: |
+            xauusd-bot-state-
+
+      - name: Run XAUUSD signal bot (UTC)
+        env:
+          TZ: UTC
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'BOTH' }}
+          ACCOUNT_BALANCE: ${{ vars.ACCOUNT_BALANCE || '1000.0' }}
+          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '1.0' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python bot.py "${RUN_MODE}"
+
+      - name: Save SQLite DB & backtest chart to cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            trading_signals.db
+            backtest_performance.png
+          key: xauusd-bot-state-${{ github.run_id }}
+
+      - name: Upload backtest performance chart artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xauusd-backtest-chart
+          path: backtest_performance.png
+          if-no-files-found: ignore
