@@ -429,13 +429,15 @@ def build_bias_lookup(df_bias, fast, slow):
     """Lookup bias HTF hanya dari bar 1h yang sudah tertutup (anti-lookahead)."""
     gap = (ema(df_bias["close"], fast) - ema(df_bias["close"], slow)).to_numpy(dtype=float)
     batr = atr(df_bias).to_numpy(dtype=float)
-    closed_end = (df_bias.index + pd.Timedelta(hours=1)).to_numpy()
+    # Perbandingan pakai epoch nanodetik (int64) agar bebas ambiguitas timezone:
+    # .to_numpy() pada DatetimeIndex tz-aware menghasilkan objek Timestamp, bukan datetime64.
+    closed_end_ns = (df_bias.index + pd.Timedelta(hours=1)).asi8
     gap = np.nan_to_num(gap, nan=0.0, posinf=0.0, neginf=0.0)
     batr = np.nan_to_num(batr, nan=0.0, posinf=0.0, neginf=0.0)
 
     def lookup(ts):
-        ts64 = np.datetime64(pd.Timestamp(ts).tz_convert("UTC"))
-        idx = int(np.searchsorted(closed_end, ts64, side="right")) - 1
+        ts_ns = pd.Timestamp(ts).tz_convert("UTC").value
+        idx = int(np.searchsorted(closed_end_ns, ts_ns, side="right")) - 1
         idx = max(0, idx)
         return float(gap[idx]), float(batr[idx])
 
