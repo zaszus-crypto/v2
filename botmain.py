@@ -1128,7 +1128,7 @@ def run_self_check():
 
     rng = np.random.default_rng(42)  # deterministik
     n = 600
-    idx = pd.date_range(end=now_utc().floor("min"), periods=n, freq="5min", tz="UTC")
+    idx = pd.date_range(end=pd.Timestamp(now_utc()).floor("min"), periods=n, freq="5min", tz="UTC")
     base = 2650.0 + np.cumsum(rng.normal(0, 0.8, n))
     o = base.copy()
     c = base + rng.normal(0, 0.3, n)
