@@ -5,3 +5,9 @@
 2026-12-09 03:57 UTC | CALIB_SKIPPED | COINBASE_PAXGUSD: Yahoo XAUUSD=X gagal (query1+query2): GET gagal setelah 2 percobaan: HTTP 404: {"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}
 2026-12-09 03:57 UTC | DATA_OK | COINBASE_PAXGUSD [backtest] bars=350 mult=1.00000 last=3753.44
 2026-12-09 03:57 UTC | BACKTEST | {"source": "COINBASE_PAXGUSD", "best_is": {"sl_mult": 1.0, "threshold": 60.0, "metrics": {"n_trades": 0, "total_R": 0.0, "winrate": 0.0, "profit_factor": 0.0, "max_dd_R": 0.0, "std_R": 0.0, "objective": -999.0}}, "oos_metrics": {"n_trades": 0, "total_R": 0.0, "winrate": 0.0, "profit_factor": 0.0, "max_dd_R": 0.0, "std_R": 0.0, "objective": -999.0}}
+2026-12-09 05:24 UTC | CIRCUIT_BREAKER_OPEN | SELFCHECK_CB: 12 gagal beruntun -> dilewati 24 jam
+2026-12-09 05:24 UTC | CALIB_OK | YAHOO_GC_FUTURES anchor=SWISSQUOTE_XAUUSD mult=0.99183
+2026-12-09 05:24 UTC | DATA_OK | YAHOO_GC_FUTURES [live] bars=781 mult=0.99183 calib=OK/SWISSQUOTE_XAUUSD last=3763.01
+2026-12-09 05:24 UTC | CALIB_OK | YAHOO_GC_FUTURES anchor=SWISSQUOTE_XAUUSD mult=0.99180
+2026-12-09 05:24 UTC | DATA_OK | YAHOO_GC_FUTURES [backtest] bars=6405 mult=0.99180 calib=OK/SWISSQUOTE_XAUUSD last=3762.89
+2026-12-09 05:24 UTC | BACKTEST | {"source": "YAHOO_GC_FUTURES", "best_is": {"sl_mult": 2.0, "threshold": 65.0, "tp_mults": [2.0, 3.0, 5.0], "metrics": {"n_trades": 7, "total_R": 6.349999991661768, "winrate": 100.0, "profit_factor": 999.0, "max_dd_R": 0.0, "std_R": 0.47012807554346475, "objective": 3.567045973102521}}, "robustness": {"half1_R": 6.349999991661768, "half2_R": -1.650000004443976, "robust": false}, "oos_metrics": {"n_trades": 7, "total_R": 1.8499999941583782, "winrate": 57.14285714285714, "profit_factor": 1.6166666647194594, "max_dd_R": 1.5000000008168808, "std_R": 1.1382048156304554, "objective": -1.0028097422528566}}
