@@ -1,0 +1,3 @@
+2026-12-09 06:09 UTC | CATCHUP_SCAN | 36 bar tertinggal dievaluasi ulang
+2026-12-09 06:09 UTC | BACKTEST | mulai | sumber=YAHOO_GC_FUTURES bar=6463
+2026-12-09 06:09 UTC | BACKTEST_RESULT | {"all": {"n": 529, "total_R": 62.98488527677679, "winrate": 46.502835538752365, "pf": 1.2243893823033056, "max_dd": 28.490827194471315}, "trend": {"n": 529, "total_R": 62.98488527677679, "winrate": 46.502835538752365, "pf": 1.2243893823033056, "max_dd": 28.490827194471315}, "choppy": {"n": 0, "total_R": 0.0, "winrate": 0.0, "pf": 0.0}}
