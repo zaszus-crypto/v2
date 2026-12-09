@@ -12,7 +12,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: xauusd-signal-bot
+  group: xauusd-signal-bot-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
