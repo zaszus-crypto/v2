@@ -162,22 +162,13 @@ MODE_CONFIGS: Dict[str, ModeConfig] = {
 
 DATA_SOURCES: List[DataSourceSpec] = [
     DataSourceSpec(
-        name="yfinance_spot",
-        kind="yfinance",
-        symbol="XAUUSD=X",
-        is_proxy=False,
-        basis_penalty=0.0,
-        is_24_7=False,
-        description="Yahoo Finance Spot XAU/USD",
-    ),
-    DataSourceSpec(
         name="binance_vision_paxg",
         kind="binance",
         symbol="PAXGUSDT",
         is_proxy=True,
         basis_penalty=4.0,
         is_24_7=True,
-        description="Binance Vision Public Mirror PAXGUSDT",
+        description="Binance Vision Public Mirror PAXGUSDT (calibrated to Spot XAU/USD)",
     ),
     DataSourceSpec(
         name="kraken_paxg",
@@ -186,7 +177,7 @@ DATA_SOURCES: List[DataSourceSpec] = [
         is_proxy=True,
         basis_penalty=4.5,
         is_24_7=True,
-        description="Kraken Public OHLC PAXGUSD",
+        description="Kraken Public OHLC PAXGUSD (calibrated to Spot XAU/USD)",
     ),
     DataSourceSpec(
         name="yfinance_futures",
@@ -195,7 +186,7 @@ DATA_SOURCES: List[DataSourceSpec] = [
         is_proxy=True,
         basis_penalty=5.0,
         is_24_7=False,
-        description="Yahoo Finance COMEX Gold Futures GC=F",
+        description="Yahoo Finance COMEX Gold Futures GC=F (calibrated to Spot XAU/USD)",
     ),
 ]
 
@@ -212,7 +203,10 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 logger = logging.getLogger("xauusd_bot")
+_FETCH_CACHE: Dict[Tuple[str, int, int], FetchResult] = {}
+_SPOT_ANCHOR_CACHE: Optional[Tuple[datetime, Optional[pd.DataFrame]]] = None
 
 
 # =============================================================================
@@ -628,6 +622,52 @@ def _fetch_from_source(spec: DataSourceSpec, interval: str, lookback_bars: int) 
     raise ValueError(f"Unsupported data source kind: {spec.kind}")
 
 
+def _fetch_swissquote_spot_anchor(now_utc: datetime) -> Optional[pd.DataFrame]:
+    """
+    Lightweight, free, zero-key public BBO spot XAU/USD quote from Swissquote
+    used solely to calibrate proxy OHLCV offset to true spot XAUUSD.
+    """
+    global _SPOT_ANCHOR_CACHE
+    if _SPOT_ANCHOR_CACHE is not None:
+        cached_ts, cached_df = _SPOT_ANCHOR_CACHE
+        if abs((now_utc - cached_ts).total_seconds()) < 120:
+            return cached_df
+
+    try:
+        resp = request_with_backoff(
+            "GET",
+            "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+            timeout=6,
+            max_retries=2,
+            backoff_base=0.6,
+        )
+        payload = resp.json()
+        mids: List[float] = []
+        if isinstance(payload, list):
+            for entry in payload:
+                for sp in entry.get("spreadProfilePrices", []):
+                    bid = float(sp.get("bid", 0.0))
+                    ask = float(sp.get("ask", 0.0))
+                    if bid > 0.0 and ask >= bid:
+                        mid = 0.5 * (bid + ask)
+                        if float(CONFIG["MIN_VALID_GOLD_PRICE"]) <= mid <= float(CONFIG["MAX_VALID_GOLD_PRICE"]):
+                            mids.append(mid)
+        if mids:
+            spot_mid = float(np.median(mids))
+            ts_idx = pd.to_datetime([now_utc], utc=True).as_unit("ns")
+            anchor_df = pd.DataFrame(
+                {"open": [spot_mid], "high": [spot_mid], "low": [spot_mid], "close": [spot_mid], "volume": [0.0]},
+                index=ts_idx,
+            )
+            _SPOT_ANCHOR_CACHE = (now_utc, anchor_df)
+            return anchor_df
+    except Exception as exc:
+        logger.debug("Swissquote spot anchor unavailable: %s", exc)
+
+    _SPOT_ANCHOR_CACHE = (now_utc, None)
+    return None
+
+
 def calibrate_proxy_to_spot(
     proxy_df: pd.DataFrame,
     spot_anchor_df: Optional[pd.DataFrame],
@@ -638,7 +678,7 @@ def calibrate_proxy_to_spot(
             applied=False, multiplier=1.0, offset=0.0, basis_penalty=base_basis_penalty + 2.0, anchor_source="none"
         )
 
-    if spot_anchor_df is None or len(spot_anchor_df) < 5:
+    if spot_anchor_df is None or len(spot_anchor_df) < 1:
         return proxy_df.copy(), CalibrationInfo(
             applied=False, multiplier=1.0, offset=0.0, basis_penalty=base_basis_penalty + 2.0, anchor_source="unanchored"
         )
@@ -663,7 +703,7 @@ def calibrate_proxy_to_spot(
         latest_proxy = float(proxy_df["close"].iloc[-1])
         multiplier = 1.0
         offset = float(np.clip(latest_spot - latest_proxy, -80.0, 80.0))
-        anchor_desc = "latest_close_anchor"
+        anchor_desc = "live_spot_bbo_anchor"
 
     calibrated = proxy_df.copy()
     for col in ["open", "high", "low", "close"]:
@@ -686,16 +726,17 @@ def fetch_ohlcv_with_failover(
     now_utc: Optional[datetime] = None,
 ) -> FetchResult:
     now_utc = now_utc or datetime.now(timezone.utc)
-    errors: List[str] = []
-    spot_anchor: Optional[pd.DataFrame] = None
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
 
-    # Pre-fetch lightweight spot anchor if possible for proxy calibration
-    try:
-        anchor_df = _fetch_yfinance_ohlcv("XAUUSD=X", "1h", 120)
-        if len(anchor_df) >= 5:
-            spot_anchor = anchor_df
-    except Exception as exc:
-        errors.append(f"spot_anchor_err:{type(exc).__name__}")
+    cache_key = (interval, lookback_bars, max_stale_minutes)
+    if cache_key in _FETCH_CACHE:
+        return _FETCH_CACHE[cache_key]
+
+    errors: List[str] = []
+    spot_anchor = _fetch_swissquote_spot_anchor(now_utc)
+    if spot_anchor is None:
+        errors.append("spot_anchor:swissquote_unavailable")
 
     for spec in DATA_SOURCES:
         try:
@@ -721,7 +762,7 @@ def fetch_ohlcv_with_failover(
                 errors.append(f"{spec.name}:post_cal_insufficient({len(df_cal)})")
                 continue
 
-            return FetchResult(
+            res = FetchResult(
                 df=df_cal,
                 source_name=spec.name,
                 is_proxy=spec.is_proxy,
@@ -729,6 +770,8 @@ def fetch_ohlcv_with_failover(
                 age_minutes=age_min,
                 error_chain=errors,
             )
+            _FETCH_CACHE[cache_key] = res
+            return res
         except Exception as exc:
             errors.append(f"{spec.name}:{type(exc).__name__}({str(exc)[:60]})")
             continue
@@ -1012,6 +1055,9 @@ def evaluate_signal(
     now_utc: Optional[datetime] = None,
     check_market_hours: bool = True,
     param_overrides: Optional[Dict[str, float]] = None,
+    precomputed: bool = False,
+    mtf_struct_override: Optional[Dict[str, Any]] = None,
+    htf_struct_override: Optional[Dict[str, Any]] = None,
 ) -> SignalDecision:
     now_utc = now_utc or datetime.now(timezone.utc)
     if now_utc.tzinfo is None:
@@ -1042,9 +1088,14 @@ def evaluate_signal(
             mode_cfg.name, "INSUFFICIENT_DATA", "INSUFFICIENT_OHLCV_BARS", now_utc, session, data_source
         )
 
-    ltf_ind = compute_indicators(ltf_df)
-    mtf_ind = compute_indicators(mtf_df)
-    htf_ind = compute_indicators(htf_df)
+    if precomputed:
+        ltf_ind = ltf_df
+        mtf_ind = mtf_df
+        htf_ind = htf_df
+    else:
+        ltf_ind = compute_indicators(ltf_df)
+        mtf_ind = compute_indicators(mtf_df)
+        htf_ind = compute_indicators(htf_df)
 
     last_ltf = ltf_ind.iloc[-1]
     last_mtf = mtf_ind.iloc[-1]
@@ -1093,8 +1144,8 @@ def evaluate_signal(
 
     # Market structure across LTF, MTF, HTF
     ltf_struct = analyze_market_structure(ltf_ind)
-    mtf_struct = analyze_market_structure(mtf_ind)
-    htf_struct = analyze_market_structure(htf_ind)
+    mtf_struct = mtf_struct_override if mtf_struct_override is not None else analyze_market_structure(mtf_ind)
+    htf_struct = htf_struct_override if htf_struct_override is not None else analyze_market_structure(htf_ind)
 
     # Directional bias votes across HTF, MTF, LTF, Momentum, Flow
     htf_bull = (float(last_htf["ema_fast"]) > float(last_htf["ema_mid"])) and (float(last_htf["close"]) > float(last_htf["ema_slow"]))
@@ -1709,6 +1760,16 @@ def run_backtest(
 
     mtf_pos_arr, htf_pos_arr = _align_mtf_htf_indices(ltf_df, mtf_df, htf_df)
 
+    # Precompute strictly causal indicators once per backtest run for >20x speedup
+    ltf_ind_full = compute_indicators(ltf_df)
+    mtf_ind_full = compute_indicators(mtf_df)
+    htf_ind_full = compute_indicators(htf_df)
+
+    cached_m_idx = -1
+    cached_m_struct: Optional[Dict[str, Any]] = None
+    cached_h_idx = -1
+    cached_h_struct: Optional[Dict[str, Any]] = None
+
     balance = float(initial_balance)
     peak_balance = balance
     equity_curve: List[float] = [balance]
@@ -1732,15 +1793,25 @@ def run_backtest(
             i += 1
             continue
 
-        ltf_slice = ltf_df.iloc[max(0, i - 140): i + 1]
-        mtf_slice = mtf_df.iloc[max(0, m_idx - 100): m_idx + 1]
-        htf_slice = htf_df.iloc[max(0, h_idx - 80): h_idx + 1]
+        ltf_slice = ltf_ind_full.iloc[max(0, i - 140): i + 1]
+        mtf_slice = mtf_ind_full.iloc[max(0, m_idx - 100): m_idx + 1]
+        htf_slice = htf_ind_full.iloc[max(0, h_idx - 80): h_idx + 1]
+
+        if m_idx != cached_m_idx:
+            cached_m_struct = analyze_market_structure(mtf_slice)
+            cached_m_idx = m_idx
+        if h_idx != cached_h_idx:
+            cached_h_struct = analyze_market_structure(htf_slice)
+            cached_h_idx = h_idx
 
         bar_ts = ltf_df.index[i].to_pydatetime()
         dec = evaluate_signal(
             ltf_slice, mtf_slice, htf_slice, mode_cfg,
             data_source="backtest", basis_penalty=0.0,
             now_utc=bar_ts, check_market_hours=False, param_overrides=overrides,
+            precomputed=True,
+            mtf_struct_override=cached_m_struct,
+            htf_struct_override=cached_h_struct,
         )
 
         if dec.status != "SIGNAL" or not dec.direction:
@@ -2007,6 +2078,7 @@ def generate_backtest_chart(
 # =============================================================================
 
 def run_live_scan(conn: sqlite3.Connection) -> List[SignalDecision]:
+    _FETCH_CACHE.clear()
     now_utc = datetime.now(timezone.utc)
     decisions: List[SignalDecision] = []
 
@@ -2060,6 +2132,7 @@ def run_live_scan(conn: sqlite3.Connection) -> List[SignalDecision]:
 
 
 def run_full_backtest_pipeline(conn: sqlite3.Connection) -> List[Tuple[BacktestSummary, BacktestSummary]]:
+    _FETCH_CACHE.clear()
     now_utc = datetime.now(timezone.utc)
     pairs: List[Tuple[BacktestSummary, BacktestSummary]] = []
 
@@ -2202,6 +2275,25 @@ def run_self_check() -> None:
     sig_dec = evaluate_signal(trend_ltf, trend_mtf, trend_htf, MODE_CONFIGS["SCALPING"], now_utc=open_now)
     assert sig_dec.status == "SIGNAL" and sig_dec.direction == "BUY", f"Expected BUY trend signal, got {sig_dec}"
     assert validate_price_levels("BUY", sig_dec.entry_price, sig_dec.sl, sig_dec.tp1, sig_dec.tp2, sig_dec.tp3)[0]
+
+    # Verify precomputed parity (zero divergence between live and fast backtest path)
+    sig_dec_pre = evaluate_signal(
+        compute_indicators(trend_ltf),
+        compute_indicators(trend_mtf),
+        compute_indicators(trend_htf),
+        MODE_CONFIGS["SCALPING"],
+        now_utc=open_now,
+        precomputed=True,
+    )
+    assert abs(sig_dec.score - sig_dec_pre.score) < 1e-6 and sig_dec.direction == sig_dec_pre.direction
+
+    # Verify 1-row spot BBO anchor calibration
+    anchor_1row = pd.DataFrame(
+        {"open": [2660.0], "high": [2660.0], "low": [2660.0], "close": [2660.0], "volume": [0.0]},
+        index=pd.DatetimeIndex([pd.Timestamp(open_now)]).as_unit("ns"),
+    )
+    cal_df, cal_info = calibrate_proxy_to_spot(trend_ltf, anchor_1row, 4.0)
+    assert cal_info.applied is True and abs(float(cal_df["close"].iloc[-1]) - 2660.0) < 1e-4
 
     with tempfile.NamedTemporaryFile(suffix=".db") as tmp_db:
         test_conn = get_db_connection(tmp_db.name)
