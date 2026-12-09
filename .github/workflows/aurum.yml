@@ -12,7 +12,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: aurum-signal-bot
+  group: aurum-signal-bot-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
