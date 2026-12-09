@@ -67,7 +67,15 @@ STRUCTURE_MAX_AGE = 60         # usia maksimum event struktur (bar)
 # --- Level SL/TP (kali ATR) ---
 SL_ATR_MULT = 1.5
 TP_ATR_MULTS = (1.0, 2.0, 3.0)
+TP_PROFILE_GRID = ((1.0, 2.0, 3.0),   # TP1 = 0.67R (payoff cepat)
+                   (1.5, 3.0, 4.5),   # TP1 = 1R (payoff seimbang)
+                   (2.0, 3.0, 5.0))   # TP1 = 1.33R (payoff selektif)
 ENTRY_ZONE_ATR_FRAC = 0.15
+CHOPPY_THRESHOLD_BUMP = 5.0    # ambang skor ekstra saat rezim CHOPPY
+
+# --- Jam rawan spread: rollover NY (5pm ET) & tutup pekan Jumat ---
+NO_TRADE_WINDOWS_UTC = ((21, 50, 22, 15),)   # (jam_mulai, menit, jam_selesai, menit)
+FRIDAY_LAST_ENTRY_UTC = 20
 
 # --- Money management ---
 EQUITY_USD = 10000.0
@@ -80,6 +88,7 @@ LOT_STEP = 0.01
 # --- Biaya eksekusi (backtest) ---
 SPREAD_USD = 0.35              # spread tipikal XAUUSD (USD/oz)
 SLIPPAGE_USD = 0.10            # slippage per sisi (USD/oz)
+MIN_TRADES_OBJ = 12            # sampel backtest di bawah ini dianggap noise
 
 # --- Anti-spam / anti-flip-flop ---
 COOLDOWN_MINUTES = 90          # sinyal searah ditahan
@@ -91,6 +100,20 @@ HTTP_TIMEOUT = 15
 HTTP_RETRIES = 3
 MIN_BARS_MAIN = 200
 MIN_BARS_HTF = 120
+
+# --- Kalibrasi proxy -> spot XAUUSD ---
+CALIB_SPOT_MIN = 1000.0        # batas sanity harga spot XAU/USD
+CALIB_SPOT_MAX = 10000.0
+CALIB_MULT_MIN = 0.90          # rasio kalibrasi wajar (anti data anomali)
+CALIB_MULT_MAX = 1.10
+CALIB_CACHE_DAYS = 7           # umur maksimum multiplier tersimpan di SQLite
+CALIB_PENALTY_REDUCTION = 4.0  # sumber terkalibrasi dianggap lebih dekat ke spot
+CALIB_SKIP_ALERT_STREAK = 6    # run gagal kalibrasi beruntun sebelum alarm
+CALIB_SKIP_ALERT_COOLDOWN_H = 24
+
+# --- Circuit breaker sumber data ---
+CB_MAX_CONSEC_FAILS = 12       # ~1 jam pada cron */5
+CB_SKIP_HOURS = 24
 
 # --- Sesi likuiditas (jam UTC) & poin netral ---
 SESSION_POINTS = {
@@ -108,17 +131,19 @@ SWING_BIAS_FAST = 50
 SWING_BIAS_SLOW = 200          # EMA 50/200 pada 1h
 
 # --- Rantai sumber data gratis (failover berurutan) ---
+# GC=F prime + kalibrasi ke spot via anchor Swissquote; XAUUSD=X yang kerap
+# 404 dari IP datacenter diturunkan ke posisi terakhir sebagai upaya terakhir.
 SOURCE_CHAIN = [
-    {"name": "YAHOO_XAUUSD_SPOT", "kind": "yahoo", "yahoo_symbol": "XAUUSD=X",
-     "basis_penalty": 0.0, "calib": None},
-    {"name": "COINBASE_PAXGUSD", "kind": "coinbase", "pair": "PAXG-USD",
-     "basis_penalty": 5.0, "calib": "yahoo_spot_ratio"},
-    {"name": "BINANCEUS_PAXGUSDT", "kind": "binanceus", "pair": "PAXGUSDT",
-     "basis_penalty": 5.0, "calib": "yahoo_spot_ratio"},
     {"name": "YAHOO_GC_FUTURES", "kind": "yahoo", "yahoo_symbol": "GC=F",
-     "basis_penalty": 8.0, "calib": "yahoo_spot_ratio"},
+     "basis_penalty": 8.0, "calib": "spot_anchor"},
+    {"name": "COINBASE_PAXGUSD", "kind": "coinbase", "pair": "PAXG-USD",
+     "basis_penalty": 5.0, "calib": "spot_anchor"},
+    {"name": "BINANCEUS_PAXGUSDT", "kind": "binanceus", "pair": "PAXGUSDT",
+     "basis_penalty": 5.0, "calib": "spot_anchor"},
     {"name": "STOOQ_XAUUSD", "kind": "stooq", "stooq_symbol": "xauusd",
      "basis_penalty": 2.0, "calib": None},
+    {"name": "YAHOO_XAUUSD_SPOT", "kind": "yahoo", "yahoo_symbol": "XAUUSD=X",
+     "basis_penalty": 0.0, "calib": None},
 ]
 
 # --- Kredensial dari environment ---
@@ -327,6 +352,182 @@ def fetch_binance_us_ohlcv(pair, interval, limit):
     return df, None
 
 
+# ============================================================
+# KALIBRASI SPOT ANCHOR + CIRCUIT BREAKER + STATE SQLITE
+# ============================================================
+def db_del_state(key):
+    con = db_connect()
+    try:
+        con.execute("DELETE FROM bot_state WHERE key = ?", (key,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def fetch_swissquote_spot_price():
+    """Harga spot tengah XAU/USD dari BBO publik Swissquote (tanpa API key).
+    Anchor kalibrasi non-Yahoo: tahan blokir IP datacenter (GitHub Actions)."""
+    url = "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD"
+    js = http_get_json(url, retries=2)
+    mids = []
+    for entry in js if isinstance(js, list) else []:
+        for sp in entry.get("spreadProfilePrices", []) or []:
+            bid = float(sp.get("bid", 0.0) or 0.0)
+            ask = float(sp.get("ask", 0.0) or 0.0)
+            if bid > 0 and ask >= bid:
+                mid = 0.5 * (bid + ask)
+                if CALIB_SPOT_MIN <= mid <= CALIB_SPOT_MAX:
+                    mids.append(mid)
+    if not mids:
+        raise RuntimeError("Swissquote BBO tanpa harga valid")
+    return float(np.median(mids))
+
+
+def fetch_spot_anchor_price():
+    """Rantai anchor kalibrasi: Swissquote -> Yahoo XAUUSD=X -> None.
+    Return (harga, nama_anchor) atau (None, None)."""
+    try:
+        return fetch_swissquote_spot_price(), "SWISSQUOTE_XAUUSD"
+    except Exception as exc:
+        forensic_audit_log("ANCHOR_FAILOVER", f"SWISSQUOTE_XAUUSD: {exc}")
+    try:
+        ref_df, ref_spot = fetch_yahoo_ohlcv("XAUUSD=X", "1h", "1d")
+        ref_df = normalize_ohlcv(ref_df, "CALIB_XAUUSD")
+        price = float(ref_spot) if ref_spot else float(ref_df["close"].iloc[-1])
+        if CALIB_SPOT_MIN <= price <= CALIB_SPOT_MAX:
+            return price, "YAHOO_XAUUSD_SPOT"
+        raise RuntimeError(f"harga anchor di luar batas sanity: {price:.2f}")
+    except Exception as exc:
+        forensic_audit_log("ANCHOR_FAILOVER", f"YAHOO_XAUUSD_SPOT: {exc}")
+    return None, None
+
+
+def get_cached_calib(source_name):
+    """Multiplier kalibrasi terakhir yang tersimpan di SQLite;
+    kedaluwarsa setelah CALIB_CACHE_DAYS hari atau rasio di luar batas wajar."""
+    raw = db_get_state(f"calib:{source_name}")
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        ts = datetime.fromisoformat(str(obj["ts"]))
+        mult = float(obj["mult"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not (CALIB_MULT_MIN <= mult <= CALIB_MULT_MAX):
+        return None
+    age_days = (now_utc() - ts).total_seconds() / 86400.0
+    if age_days < 0 or age_days > CALIB_CACHE_DAYS:
+        return None
+    return mult
+
+
+def save_calib(source_name, mult):
+    db_set_state(f"calib:{source_name}",
+                 json.dumps({"mult": float(mult), "ts": now_utc().isoformat()}))
+
+
+def cb_state_key(name):
+    return f"cb:{name}"
+
+
+def cb_is_open(name):
+    """True bila sumber sedang di-skip karena terlalu sering gagal."""
+    raw = db_get_state(cb_state_key(name))
+    if not raw:
+        return False
+    try:
+        obj = json.loads(raw)
+        until = obj.get("open_until")
+        fails = int(obj.get("fails", 0))
+        if not until:
+            return False
+        if now_utc() >= datetime.fromisoformat(str(until)):
+            if fails >= CB_MAX_CONSEC_FAILS:
+                db_del_state(cb_state_key(name))  # masa hukuman habis: coba lagi dari nol
+            return False
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def cb_record_failure(name):
+    raw = db_get_state(cb_state_key(name))
+    fails = 1
+    if raw:
+        try:
+            fails = int(json.loads(raw).get("fails", 0)) + 1
+        except (ValueError, TypeError):
+            fails = 1
+    open_until = None
+    if fails >= CB_MAX_CONSEC_FAILS:
+        open_until = (now_utc() + timedelta(hours=CB_SKIP_HOURS)).isoformat()
+        forensic_audit_log("CIRCUIT_BREAKER_OPEN",
+                           f"{name}: {fails} gagal beruntun -> dilewati {CB_SKIP_HOURS} jam")
+    db_set_state(cb_state_key(name), json.dumps({"fails": fails, "open_until": open_until}))
+
+
+def cb_record_success(name):
+    db_del_state(cb_state_key(name))
+
+
+def calib_skip_alert():
+    """Alarm Telegram maksimal sekali per 24 jam bila kalibrasi gagal beruntun."""
+    try:
+        streak = int(db_get_state("calib_skip_streak", "0") or 0)
+    except ValueError:
+        streak = 0
+    streak += 1
+    db_set_state("calib_skip_streak", str(streak))
+    if streak < CALIB_SKIP_ALERT_STREAK:
+        return
+    last_raw = db_get_state("calib_alert_last_ts")
+    if last_raw:
+        try:
+            if (now_utc() - datetime.fromisoformat(last_raw)
+                    < timedelta(hours=CALIB_SKIP_ALERT_COOLDOWN_H)):
+                return
+        except ValueError:
+            pass
+    db_set_state("calib_alert_last_ts", now_utc().isoformat())
+    send_telegram(
+        "⚠️ <b>XAUUSD Bot — Kalibrasi Tersendat</b>\n"
+        f"Kalibrasi ke spot gagal <code>{streak}</code> run beruntun.\n"
+        "Sinyal berjalan dengan multiplier 1.0 + penalti basis. "
+        "Periksa anchor data (Swissquote/Yahoo)."
+    )
+    forensic_audit_log("CALIB_ALERT", f"alarm dikirim pada streak={streak}")
+
+
+def apply_calibration(src, df_main, df_htf, mode="live"):
+    """Kalibrasi proxy -> spot, tiga lapis:
+    1) anchor live (Swissquote -> Yahoo), 2) cache SQLite (7 hari), 3) mult 1.0.
+    Return (mult, status, nama_anchor)."""
+    name = src["name"]
+    spot, anchor = fetch_spot_anchor_price()
+    base_price = float(df_main["close"].iloc[-1])
+    if spot and base_price > 0:
+        mult = spot / base_price
+        if CALIB_MULT_MIN <= mult <= CALIB_MULT_MAX:
+            save_calib(name, mult)
+            db_set_state("calib_skip_streak", "0")
+            forensic_audit_log("CALIB_OK", f"{name} anchor={anchor} mult={mult:.5f}")
+            return mult, "OK", anchor
+        forensic_audit_log("CALIB_ANOMALY",
+                           f"{name}: rasio {mult:.4f} di luar batas wajar, anchor={anchor}")
+    cached = get_cached_calib(name)
+    if cached is not None:
+        forensic_audit_log("CALIB_CACHED",
+                           f"{name} mult={cached:.5f} (anchor live gagal, pakai cache SQLite)")
+        return cached, "CACHED", "SQLITE_CACHE"
+    if mode == "live":
+        calib_skip_alert()
+    forensic_audit_log("CALIB_SKIPPED",
+                       f"{name}: anchor live & cache tidak tersedia, lanjut mult=1.0 "
+                       "(risiko basis ditutup penalti sumber)")
+    return 1.0, "SKIPPED", "NONE"
+
+
 def fetch_market_data(mode="live"):
     """Kembalikan (df_main_5m, df_htf_1h, meta) atau raise DataUnavailableError."""
     if mode == "live":
@@ -334,6 +535,10 @@ def fetch_market_data(mode="live"):
     else:
         main_iv, main_rng, htf_iv, htf_rng = "5m", "30d", "1h", "90d"
     for src in SOURCE_CHAIN:
+        name = src["name"]
+        if cb_is_open(name):
+            forensic_audit_log("DATA_CB_SKIP", f"{name}: circuit breaker aktif, sumber dilewati")
+            continue
         try:
             kind = src["kind"]
             if kind == "yahoo":
@@ -359,39 +564,33 @@ def fetch_market_data(mode="live"):
                 )
             if is_data_stale(df_main):
                 raise RuntimeError("data stale (>{} menit)".format(DATA_STALE_MAX_MIN))
-            # Kalibrasi proxy -> spot XAUUSD (offset 0, multiplier rasio).
-            # Graceful: bila referensi Yahoo gagal (IP diblokir), lanjut dengan
-            # multiplier 1.0; risiko basis sudah ditutup penalti basis sumber.
-            mult = 1.0
-            if src["calib"] == "yahoo_spot_ratio":
-                try:
-                    ref_df, ref_spot = fetch_yahoo_ohlcv("XAUUSD=X", "1h", "1d")
-                    ref_df = normalize_ohlcv(ref_df, "CALIB_XAUUSD")
-                    ref_price = float(ref_spot) if ref_spot else float(ref_df["close"].iloc[-1])
-                    base_price = float(df_main["close"].iloc[-1])
-                    if ref_price > 0 and base_price > 0:
-                        mult = ref_price / base_price
-                    for frame in (df_main, df_htf):
-                        for col in ("open", "high", "low", "close"):
-                            frame[col] = frame[col] * mult
-                    forensic_audit_log("CALIB_OK", f"{src['name']} mult={mult:.5f}")
-                except Exception as exc:
-                    mult = 1.0
-                    forensic_audit_log("CALIB_SKIPPED", f"{src['name']}: {exc}")
+            mult, calib_status, anchor = 1.0, "NOT_NEEDED", "-"
+            if src["calib"] == "spot_anchor":
+                mult, calib_status, anchor = apply_calibration(src, df_main, df_htf, mode)
+                for frame in (df_main, df_htf):
+                    for col in ("open", "high", "low", "close"):
+                        frame[col] = frame[col] * mult
+            cb_record_success(name)
+            eff_penalty = src["basis_penalty"]
+            if calib_status in ("OK", "CACHED"):
+                eff_penalty = max(0.0, eff_penalty - CALIB_PENALTY_REDUCTION)
             meta = {
-                "source": src["name"],
-                "basis_penalty": src["basis_penalty"],
+                "source": name,
+                "basis_penalty": eff_penalty,
                 "calib_multiplier": mult,
+                "calib_status": calib_status,
+                "calib_anchor": anchor,
                 "last_price": float(df_main["close"].iloc[-1]),
             }
             forensic_audit_log(
                 "DATA_OK",
-                f"{src['name']} [{mode}] bars={len(df_main)} mult={mult:.5f} "
-                f"last={meta['last_price']:.2f}",
+                f"{name} [{mode}] bars={len(df_main)} mult={mult:.5f} "
+                f"calib={calib_status}/{anchor} last={meta['last_price']:.2f}",
             )
             return df_main, df_htf, meta
         except Exception as exc:
-            forensic_audit_log("DATA_FAILOVER", f"{src['name']} [{mode}]: {exc}")
+            cb_record_failure(name)
+            forensic_audit_log("DATA_FAILOVER", f"{name} [{mode}]: {exc}")
     raise DataUnavailableError("Semua sumber data gratis gagal diambil")
 
 
@@ -579,6 +778,19 @@ def session_of(ts):
     return "OFF_PEAK"
 
 
+def in_no_trade_window(ts):
+    """True saat spread XAUUSD rawan melebar: rollover NY 5pm ET dan
+    tutup pekan Jumat. Entry baru ditahan; posisi yang ada tetap dikelola."""
+    t = pd.Timestamp(ts)
+    minutes = t.hour * 60 + t.minute
+    if t.day_of_week == 4 and t.hour >= FRIDAY_LAST_ENTRY_UTC:
+        return True
+    for sh, sm, eh, em in NO_TRADE_WINDOWS_UTC:
+        if sh * 60 + sm <= minutes < eh * 60 + em:
+            return True
+    return False
+
+
 # ============================================================
 # MESIN KONFLUENSI (SKOR 0-100)
 # ============================================================
@@ -675,8 +887,12 @@ def evaluate_side(df_main, df_bias, bias_fast, bias_slow, meta, mode, threshold)
         return {"mode": mode, "blocked": True, "reason": "ATR_EXTREME", "score": res.get("score", 0.0)}
     if feat["atr_pct"] < ATR_PCT_HARD_MIN:
         return {"mode": mode, "blocked": True, "reason": "ATR_DEAD", "score": res.get("score", 0.0)}
+    if in_no_trade_window(df_main.index[-1]):
+        return {"mode": mode, "blocked": True, "reason": "NO_TRADE_WINDOW", "score": res.get("score", 0.0)}
     if not res["ok"]:
         return {"mode": mode, "blocked": False, "reason": res["reason"], "score": res["score"]}
+    if feat["regime"] == "CHOPPY":
+        threshold = threshold + CHOPPY_THRESHOLD_BUMP
     if res["score"] < threshold:
         return {"mode": mode, "blocked": False, "reason": "SCORE_BELOW_THRESHOLD",
                 "score": res["score"]}
@@ -946,7 +1162,24 @@ def run_signal_mode():
         print("STATUS: DATA_UNAVAILABLE")
         return
     db_set_state("last_data_status",
-                 f"OK | {meta['source']} | mult x{meta['calib_multiplier']:.5f}")
+                 f"OK | {meta['source']} | mult x{meta['calib_multiplier']:.5f} "
+                 f"({meta.get('calib_status', '-')})")
+
+    prev_feed = db_get_state("last_feed")
+    if prev_feed and prev_feed != meta["source"]:
+        db_set_state("last_feed", meta["source"])
+        record_no_signal("SCALP", 0.0, "FEED_SWITCH_GUARD", False)
+        record_no_signal("SWING", 0.0, "FEED_SWITCH_GUARD", False)
+        db_set_state("last_summary", json.dumps({
+            "status": "NO_SIGNAL", "reason": "FEED_SWITCH_GUARD",
+            "from": prev_feed, "to": meta["source"], "ts": ts_str(run_ts)}))
+        forensic_audit_log(
+            "FEED_SWITCH_GUARD",
+            f"{prev_feed} -> {meta['source']}: satu run NO_SIGNAL sebagai konfirmasi feed baru",
+        )
+        print(f"STATUS: NO_SIGNAL (FEED_SWITCH_GUARD) | {prev_feed} -> {meta['source']}")
+        return
+    db_set_state("last_feed", meta["source"])
 
     scalp = evaluate_side(df_main, df_htf, SCALP_BIAS_FAST, SCALP_BIAS_SLOW,
                           meta, "SCALP", SCORE_THRESHOLD_SCALP)
@@ -1066,10 +1299,11 @@ def run_check_mode():
 # ============================================================
 # BACKTEST (SPREAD + SLIPPAGE, OUT-OF-SAMPLE, GRID PENALTI)
 # ============================================================
-def simulate(df, df_bias, sl_mult, threshold, basis_penalty):
+def simulate(df, df_bias, sl_mult, threshold, basis_penalty, tp_mults=TP_ATR_MULTS):
     """Simulasi bar-per-bar: entry close + spread/2 + slippage, TP1/2/3 parsial
     (50/30/20%), SL pindah ke BE setelah TP1. SL dieksekusi lebih dulu (konservatif).
-    Hasil dalam unit R (1R = jarak SL)."""
+    Entry ditahan pada jam rawan spread & ambang dinaikkan saat CHOPPY,
+    identik dengan gerbang sinyal live. Hasil dalam unit R (1R = jarak SL)."""
     arrs = precompute_indicators(df)
     bias = build_bias_lookup(df_bias, SCALP_BIAS_FAST, SCALP_BIAS_SLOW)
     n = len(df)
@@ -1102,8 +1336,11 @@ def simulate(df, df_bias, sl_mult, threshold, basis_penalty):
         feat = features_at(arrs, i, bias, ts)
         if feat["atr_pct"] > ATR_PCT_HARD_MAX or feat["atr_pct"] < ATR_PCT_HARD_MIN:
             continue
+        if in_no_trade_window(ts):
+            continue
+        th_eff = threshold + (CHOPPY_THRESHOLD_BUMP if feat["regime"] == "CHOPPY" else 0.0)
         res = evaluate_at(feat, session_of(ts), basis_penalty)
-        if not (res["ok"] and res["score"] >= threshold):
+        if not (res["ok"] and res["score"] >= th_eff):
             continue
         d = res["direction"]
         entry_raw = float(arrs["close"][i])
@@ -1114,7 +1351,7 @@ def simulate(df, df_bias, sl_mult, threshold, basis_penalty):
         else:
             entry = entry_raw - SPREAD_USD / 2.0 - SLIPPAGE_USD
             sl = entry + sl_mult * atr_v
-        tps = [entry + d * m * atr_v for m in TP_ATR_MULTS]
+        tps = [entry + d * m * atr_v for m in tp_mults]
         if not validate_levels(d, entry, sl, tps):
             continue
         risk_dist = abs(entry - sl)
@@ -1141,8 +1378,10 @@ def backtest_metrics(trades):
     max_dd = float(dd.max()) if dd.size else 0.0
     gross_win = float(rs[rs > 0].sum())
     gross_loss = float(-rs[rs < 0].sum())
-    pf = gross_win / (gross_loss + 1e-8)
-    objective = float(eq[-1] - 2.0 * max_dd - 0.5 * float(np.std(rs)))
+    pf = min(gross_win / max(gross_loss, 1e-8), 999.0)
+    raw_obj = float(eq[-1] - 2.0 * max_dd - 0.5 * float(np.std(rs)))
+    sample_factor = min(1.0, float(rs.size) / MIN_TRADES_OBJ)
+    objective = raw_obj * sample_factor  # sampel kecil = noise, jangan menang grid
     return {"n_trades": int(rs.size), "total_R": float(eq[-1]),
             "winrate": float((rs > 0).mean() * 100.0), "profit_factor": float(pf),
             "max_dd_R": max_dd, "std_R": float(np.std(rs)), "objective": objective}
@@ -1191,25 +1430,41 @@ def run_backtest_mode():
         return
     df_is = df_main.iloc[:split].copy()
     df_oos = df_main.iloc[split:].copy()
-    grid = [(sl, th) for sl in (1.0, 1.5, 2.0) for th in (60.0, 65.0, 70.0)]
+    grid = [(sl, th, tp)
+            for sl in (1.0, 1.5, 2.0)
+            for th in (60.0, 65.0, 70.0, 75.0)
+            for tp in TP_PROFILE_GRID]
     rows = []
-    for sl_mult, th in grid:
-        tr = simulate(df_is, df_htf, sl_mult, th, meta["basis_penalty"])
+    for sl_mult, th, tp in grid:
+        tr = simulate(df_is, df_htf, sl_mult, th, meta["basis_penalty"], tp)
         m = backtest_metrics(tr)
-        rows.append({"sl_mult": sl_mult, "threshold": th, "metrics": m, "_trades": tr})
-        print(f"IS  SL={sl_mult:.1f} ambang={th:.0f} | trade={m['n_trades']} "
+        rows.append({"sl_mult": sl_mult, "threshold": th, "tp": tp, "metrics": m, "_trades": tr})
+        print(f"IS  SL={sl_mult:.1f} ambang={th:.0f} TP={tp} | trade={m['n_trades']} "
               f"totalR={m['total_R']:.2f} WR={m['winrate']:.1f}% PF={m['profit_factor']:.2f} "
               f"MaxDD={m['max_dd_R']:.2f} objektif={m['objective']:.2f}")
     best = max(rows, key=lambda r: r["metrics"]["objective"])
-    trades_oos = simulate(df_oos, df_htf, best["sl_mult"], best["threshold"], meta["basis_penalty"])
+    half = split // 2
+    tr_h1 = simulate(df_is.iloc[:half].copy(), df_htf, best["sl_mult"], best["threshold"],
+                     meta["basis_penalty"], best["tp"])
+    tr_h2 = simulate(df_is.iloc[half:].copy(), df_htf, best["sl_mult"], best["threshold"],
+                     meta["basis_penalty"], best["tp"])
+    m_h1, m_h2 = backtest_metrics(tr_h1), backtest_metrics(tr_h2)
+    robust = m_h1["total_R"] > 0 and m_h2["total_R"] > 0
+    print(f"Robustness IS: paruh-1 totalR={m_h1['total_R']:.2f} (trade={m_h1['n_trades']}) | "
+          f"paruh-2 totalR={m_h2['total_R']:.2f} (trade={m_h2['n_trades']}) -> "
+          f"{'ROBUST' if robust else 'NOT_ROBUST'}")
+    trades_oos = simulate(df_oos, df_htf, best["sl_mult"], best["threshold"],
+                          meta["basis_penalty"], best["tp"])
     m_oos = backtest_metrics(trades_oos)
-    print(f"OOS SL={best['sl_mult']:.1f} ambang={best['threshold']:.0f} | trade={m_oos['n_trades']} "
-          f"totalR={m_oos['total_R']:.2f} WR={m_oos['winrate']:.1f}% PF={m_oos['profit_factor']:.2f} "
-          f"MaxDD={m_oos['max_dd_R']:.2f}")
+    print(f"OOS SL={best['sl_mult']:.1f} ambang={best['threshold']:.0f} TP={best['tp']} | "
+          f"trade={m_oos['n_trades']} totalR={m_oos['total_R']:.2f} WR={m_oos['winrate']:.1f}% "
+          f"PF={m_oos['profit_factor']:.2f} MaxDD={m_oos['max_dd_R']:.2f}")
     forensic_audit_log("BACKTEST", json.dumps({
         "source": meta["source"],
         "best_is": {"sl_mult": best["sl_mult"], "threshold": best["threshold"],
-                    "metrics": best["metrics"]},
+                    "tp_mults": list(best["tp"]), "metrics": best["metrics"]},
+        "robustness": {"half1_R": m_h1["total_R"], "half2_R": m_h2["total_R"],
+                       "robust": robust},
         "oos_metrics": dict(m_oos),
     }))
     plot_backtest(best["_trades"], trades_oos, best)
@@ -1282,6 +1537,45 @@ def run_self_check():
         "volume": np.full(100, np.nan),
     }, index=stale_idx)
     check("Deteksi data stale (>30 menit)", is_data_stale(df_stale))
+
+    db_set_state("calib:SELFCHECK",
+                 json.dumps({"mult": 1.005, "ts": now_utc().isoformat()}))
+    check("Cache kalibrasi valid terbaca dari SQLite",
+          get_cached_calib("SELFCHECK") == 1.005)
+    old_ts = (now_utc() - timedelta(days=CALIB_CACHE_DAYS + 1)).isoformat()
+    db_set_state("calib:SELFCHECK", json.dumps({"mult": 1.005, "ts": old_ts}))
+    check("Cache kalibrasi kedaluwarsa (>7 hari) ditolak",
+          get_cached_calib("SELFCHECK") is None)
+    db_set_state("calib:SELFCHECK",
+                 json.dumps({"mult": 1.5, "ts": now_utc().isoformat()}))
+    check("Cache kalibrasi rasio anomali ditolak",
+          get_cached_calib("SELFCHECK") is None)
+    db_del_state("calib:SELFCHECK")
+
+    for _ in range(CB_MAX_CONSEC_FAILS):
+        cb_record_failure("SELFCHECK_CB")
+    check("Circuit breaker terbuka setelah gagal beruntun",
+          cb_is_open("SELFCHECK_CB"))
+    db_set_state(cb_state_key("SELFCHECK_CB"), json.dumps(
+        {"fails": CB_MAX_CONSEC_FAILS,
+         "open_until": (now_utc() - timedelta(hours=1)).isoformat()}))
+    check("Circuit breaker kedaluwarsa -> reset penuh",
+          (not cb_is_open("SELFCHECK_CB"))
+          and db_get_state(cb_state_key("SELFCHECK_CB")) is None)
+    db_del_state(cb_state_key("SELFCHECK_CB"))
+
+    win = [pd.Timestamp("2026-12-09 22:00:00+00:00"),   # Rabu rollover -> tolak
+           pd.Timestamp("2026-12-11 20:30:00+00:00"),   # Jumat >= 20:00 -> tolak
+           pd.Timestamp("2026-12-09 12:00:00+00:00"),   # Rabu overlap -> boleh
+           pd.Timestamp("2026-12-11 19:00:00+00:00")]   # Jumat < 20:00 -> boleh
+    check("Jam rawan spread (rollover & Jumat malam) ditolak",
+          in_no_trade_window(win[0]) and in_no_trade_window(win[1])
+          and not in_no_trade_window(win[2]) and not in_no_trade_window(win[3]))
+
+    rich = [{"r": 1.0} for _ in range(MIN_TRADES_OBJ)]
+    tiny = [{"r": 1.0}]
+    check("Sampel backtest kecil terpenalti (anti-overfit grid)",
+          backtest_metrics(rich)["objective"] > backtest_metrics(tiny)["objective"])
 
     ok = all(results)
     print(f"SELF_CHECK: {'PASS' if ok else 'FAIL'} ({sum(results)}/{len(results)} tes lulus)")
