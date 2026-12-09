@@ -113,10 +113,12 @@ SOURCE_CHAIN = [
      "basis_penalty": 0.0, "calib": None},
     {"name": "COINBASE_PAXGUSD", "kind": "coinbase", "pair": "PAXG-USD",
      "basis_penalty": 5.0, "calib": "yahoo_spot_ratio"},
-    {"name": "STOOQ_XAUUSD", "kind": "stooq", "stooq_symbol": "xauusd",
-     "basis_penalty": 2.0, "calib": None},
+    {"name": "BINANCEUS_PAXGUSDT", "kind": "binanceus", "pair": "PAXGUSDT",
+     "basis_penalty": 5.0, "calib": "yahoo_spot_ratio"},
     {"name": "YAHOO_GC_FUTURES", "kind": "yahoo", "yahoo_symbol": "GC=F",
      "basis_penalty": 8.0, "calib": "yahoo_spot_ratio"},
+    {"name": "STOOQ_XAUUSD", "kind": "stooq", "stooq_symbol": "xauusd",
+     "basis_penalty": 2.0, "calib": None},
 ]
 
 # --- Kredensial dari environment ---
@@ -282,11 +284,15 @@ def fetch_coinbase_ohlcv(pair, granularity_seconds, candles):
 
 
 def fetch_stooq_ohlcv(stooq_symbol, interval_min):
-    """CSV intraday gratis Stooq (i=5 atau i=60). Volume bisa 0; feed spot XAUUSD."""
+    """CSV intraday gratis Stooq (i=5 atau i=60).
+    Catatan: dari beberapa IP datacenter Stooq membalas tantangan JavaScript;
+    jika itu terjadi, failover berjalan otomatis ke sumber berikutnya."""
     url = f"https://stooq.com/q/d/l/?s={stooq_symbol}&i={interval_min}"
     resp = (HTTP_SESSION).get(url, timeout=HTTP_TIMEOUT)
     if resp.status_code != 200 or not resp.text.strip():
         raise RuntimeError(f"Stooq HTTP {resp.status_code}")
+    if "<!DOCTYPE" in resp.text[:200] or "<html" in resp.text[:200].lower():
+        raise RuntimeError("Stooq membalas halaman tantangan browser, bukan CSV")
     df = pd.read_csv(io.StringIO(resp.text))
     cols = {c.lower(): c for c in df.columns}
     needed = ("date", "time", "open", "high", "low", "close")
@@ -301,6 +307,24 @@ def fetch_stooq_ohlcv(stooq_symbol, interval_min):
         "volume": pd.to_numeric(df[cols["volume"]], errors="coerce") if "volume" in cols else np.nan,
     }, index=ts)
     return out, None
+
+
+def fetch_binance_us_ohlcv(pair, interval, limit):
+    """Klines Binance.US (bukan binance.com): terdaftar AS, tidak kena HTTP 451
+    dari runner GitHub Actions. Format respons identik dengan binance.com."""
+    url = f"https://api.binance.us/api/v3/klines?symbol={pair}&interval={interval}&limit={limit}"
+    js = http_get_json(url)
+    if not isinstance(js, list) or not js:
+        raise RuntimeError(f"Binance.US tidak mengembalikan klines untuk {pair}")
+    idx = pd.to_datetime([int(k[0]) for k in js], unit="ms", utc=True)
+    df = pd.DataFrame({
+        "open": [float(k[1]) for k in js],
+        "high": [float(k[2]) for k in js],
+        "low": [float(k[3]) for k in js],
+        "close": [float(k[4]) for k in js],
+        "volume": [float(k[5]) for k in js],
+    }, index=idx)
+    return df, None
 
 
 def fetch_market_data(mode="live"):
@@ -318,6 +342,9 @@ def fetch_market_data(mode="live"):
             elif kind == "coinbase":
                 df_main, _ = fetch_coinbase_ohlcv(src["pair"], 300, 300)
                 df_htf, _ = fetch_coinbase_ohlcv(src["pair"], 3600, 300)
+            elif kind == "binanceus":
+                df_main, _ = fetch_binance_us_ohlcv(src["pair"], main_iv, 1000)
+                df_htf, _ = fetch_binance_us_ohlcv(src["pair"], htf_iv, 1000)
             elif kind == "stooq":
                 df_main, _ = fetch_stooq_ohlcv(src["stooq_symbol"], 5)
                 df_htf, _ = fetch_stooq_ohlcv(src["stooq_symbol"], 60)
@@ -332,18 +359,25 @@ def fetch_market_data(mode="live"):
                 )
             if is_data_stale(df_main):
                 raise RuntimeError("data stale (>{} menit)".format(DATA_STALE_MAX_MIN))
-            # Kalibrasi proxy -> spot XAUUSD (offset 0, multiplier rasio)
+            # Kalibrasi proxy -> spot XAUUSD (offset 0, multiplier rasio).
+            # Graceful: bila referensi Yahoo gagal (IP diblokir), lanjut dengan
+            # multiplier 1.0; risiko basis sudah ditutup penalti basis sumber.
             mult = 1.0
             if src["calib"] == "yahoo_spot_ratio":
-                ref_df, ref_spot = fetch_yahoo_ohlcv("XAUUSD=X", "1h", "1d")
-                ref_df = normalize_ohlcv(ref_df, "CALIB_XAUUSD")
-                ref_price = float(ref_spot) if ref_spot else float(ref_df["close"].iloc[-1])
-                base_price = float(df_main["close"].iloc[-1])
-                if ref_price > 0 and base_price > 0:
-                    mult = ref_price / base_price
-                for frame in (df_main, df_htf):
-                    for col in ("open", "high", "low", "close"):
-                        frame[col] = frame[col] * mult
+                try:
+                    ref_df, ref_spot = fetch_yahoo_ohlcv("XAUUSD=X", "1h", "1d")
+                    ref_df = normalize_ohlcv(ref_df, "CALIB_XAUUSD")
+                    ref_price = float(ref_spot) if ref_spot else float(ref_df["close"].iloc[-1])
+                    base_price = float(df_main["close"].iloc[-1])
+                    if ref_price > 0 and base_price > 0:
+                        mult = ref_price / base_price
+                    for frame in (df_main, df_htf):
+                        for col in ("open", "high", "low", "close"):
+                            frame[col] = frame[col] * mult
+                    forensic_audit_log("CALIB_OK", f"{src['name']} mult={mult:.5f}")
+                except Exception as exc:
+                    mult = 1.0
+                    forensic_audit_log("CALIB_SKIPPED", f"{src['name']}: {exc}")
             meta = {
                 "source": src["name"],
                 "basis_penalty": src["basis_penalty"],
