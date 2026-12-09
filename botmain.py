@@ -224,9 +224,10 @@ def http_get_json(url, timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES, session=None)
 # NORMALISASI & STALENESS
 # ============================================================
 def normalize_ohlcv(df, source_name):
-    """Samakan format semua sumber: index UTC, kolom OHLCV bersih."""
+    """Samakan format semua sumber: index UTC nanodetik (perbandingan epoch
+    konsisten dengan Timestamp.value), kolom OHLCV bersih."""
     out = df.copy()
-    out.index = pd.to_datetime(out.index, utc=True)
+    out.index = pd.to_datetime(out.index, utc=True).as_unit("ns")
     out = out[~out.index.duplicated(keep="last")].sort_index()
     for col in ("open", "high", "low", "close"):
         if col not in out.columns:
@@ -728,7 +729,7 @@ def build_bias_lookup(df_bias, fast, slow):
     batr = atr(df_bias).to_numpy(dtype=float)
     # Perbandingan pakai epoch nanodetik (int64) agar bebas ambiguitas timezone:
     # .to_numpy() pada DatetimeIndex tz-aware menghasilkan objek Timestamp, bukan datetime64.
-    closed_end_ns = (df_bias.index + pd.Timedelta(hours=1)).asi8
+    closed_end_ns = (df_bias.index + pd.Timedelta(hours=1)).as_unit("ns").asi8
     gap = np.nan_to_num(gap, nan=0.0, posinf=0.0, neginf=0.0)
     batr = np.nan_to_num(batr, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -791,6 +792,33 @@ def in_no_trade_window(ts):
     return False
 
 
+CATCHUP_MAX_BARS = 36   # maksimum 3 jam bar 5m dievaluasi ulang per run
+
+
+def closed_bar_positions(df, last_ts_raw, max_bars=CATCHUP_MAX_BARS):
+    """Posisi bar yang SUDAH TERTUTUP sejak timestamp terakhir diproses.
+    Bar terbuka (sedang berjalan) tidak pernah ikut, anti-repaint.
+    Return list posisi naik (lama -> baru), maksimal max_bars terakhir."""
+    last_ts = None
+    if last_ts_raw:
+        try:
+            last_ts = pd.Timestamp(last_ts_raw)
+            if last_ts.tzinfo is None:
+                last_ts = last_ts.tz_localize("UTC")
+        except ValueError:
+            last_ts = None
+    idx_ns = df.index.as_unit("ns").asi8
+    if last_ts is not None:
+        mask = idx_ns > last_ts.value
+    else:
+        mask = np.ones(len(df), dtype=bool)
+    closed = mask & (idx_ns + 300 * 10**9 <= pd.Timestamp(now_utc()).value)
+    pos = np.flatnonzero(closed)
+    if pos.size > max_bars:
+        pos = pos[-max_bars:]
+    return [int(p) for p in pos]
+
+
 # ============================================================
 # MESIN KONFLUENSI (SKOR 0-100)
 # ============================================================
@@ -841,10 +869,11 @@ def evaluate_at(feat, session_name, basis_penalty):
     return {"ok": True, "direction": direction, "score": score, "comps": comps}
 
 
-def evaluate_latest(df, df_bias, bias_fast, bias_slow, basis_penalty):
+def evaluate_latest(df, df_bias, bias_fast, bias_slow, basis_penalty, i=-1):
     arrs = precompute_indicators(df)
     bias = build_bias_lookup(df_bias, bias_fast, bias_slow)
-    i = len(df) - 1
+    if i is None or i < 0:
+        i = len(df) - 1
     ts = df.index[i]
     feat = features_at(arrs, i, bias, ts)
     sess = session_of(ts)
@@ -876,18 +905,20 @@ def compute_lot(entry, sl):
     return round(lot, 2)
 
 
-def evaluate_side(df_main, df_bias, bias_fast, bias_slow, meta, mode, threshold):
+def evaluate_side(df_main, df_bias, bias_fast, bias_slow, meta, mode, threshold,
+                  bar_index=-1, check_stale=True):
     if len(df_main) < MIN_BARS_MAIN or len(df_bias) < MIN_BARS_HTF:
         return {"mode": mode, "blocked": True, "reason": "INSUFFICIENT_DATA", "score": 0.0}
-    if is_data_stale(df_main):
+    if check_stale and is_data_stale(df_main):
         return {"mode": mode, "blocked": True, "reason": "DATA_STALE", "score": 0.0}
-    res = evaluate_latest(df_main, df_bias, bias_fast, bias_slow, meta["basis_penalty"])
+    res = evaluate_latest(df_main, df_bias, bias_fast, bias_slow, meta["basis_penalty"],
+                          i=bar_index)
     feat = res["feat"]
     if feat["atr_pct"] > ATR_PCT_HARD_MAX:
         return {"mode": mode, "blocked": True, "reason": "ATR_EXTREME", "score": res.get("score", 0.0)}
     if feat["atr_pct"] < ATR_PCT_HARD_MIN:
         return {"mode": mode, "blocked": True, "reason": "ATR_DEAD", "score": res.get("score", 0.0)}
-    if in_no_trade_window(df_main.index[-1]):
+    if in_no_trade_window(df_main.index[bar_index]):
         return {"mode": mode, "blocked": True, "reason": "NO_TRADE_WINDOW", "score": res.get("score", 0.0)}
     if not res["ok"]:
         return {"mode": mode, "blocked": False, "reason": res["reason"], "score": res["score"]}
@@ -1181,18 +1212,42 @@ def run_signal_mode():
         return
     db_set_state("last_feed", meta["source"])
 
-    scalp = evaluate_side(df_main, df_htf, SCALP_BIAS_FAST, SCALP_BIAS_SLOW,
-                          meta, "SCALP", SCORE_THRESHOLD_SCALP)
+    last_bar_raw = db_get_state("last_bar_ts")
+    positions = closed_bar_positions(df_main, last_bar_raw)
+    if not positions:
+        positions = [len(df_main) - 1]
+    if len(positions) > 1:
+        forensic_audit_log("CATCHUP_SCAN",
+                           f"{len(positions)} bar tertinggal dievaluasi ulang "
+                           f"(terakhir diproses {last_bar_raw or '-'})")
+
+    signals = []
+    newest_scalp = None
+    for pos_i in positions:
+        is_newest = pos_i == positions[-1]
+        r = evaluate_side(df_main, df_htf, SCALP_BIAS_FAST, SCALP_BIAS_SLOW,
+                          meta, "SCALP", SCORE_THRESHOLD_SCALP,
+                          bar_index=pos_i, check_stale=is_newest)
+        if "signal" in r:
+            signals.append(r["signal"])
+            if not is_newest:
+                age_min = int((now_utc() - df_main.index[pos_i].to_pydatetime())
+                              .total_seconds() // 60)
+                forensic_audit_log("SIGNAL_CATCHUP",
+                                   f"bar {df_main.index[pos_i]} skor={r['signal']['score']:.0f} "
+                                   f"tertinggal {age_min} menit")
+        if is_newest:
+            newest_scalp = r
     swing = evaluate_side(df_htf, df_htf, SWING_BIAS_FAST, SWING_BIAS_SLOW,
                           meta, "SWING", SCORE_THRESHOLD_SWING)
+    db_set_state("last_bar_ts", df_main.index[positions[-1]].isoformat())
 
     def record_ns(ns):
         record_no_signal(ns["mode"], float(ns.get("score", 0.0)),
                          ns.get("reason", "NO_SIGNAL"),
                          float(ns.get("score", 0.0)) >= NEAR_MISS_MIN_SCORE)
 
-    signals = [s["signal"] for s in (scalp, swing) if "signal" in s]
-    no_sigs = [s for s in (scalp, swing) if "signal" not in s]
+    no_sigs = [s for s in (newest_scalp, swing) if "signal" not in s]
 
     if signals:
         best = max(signals, key=lambda s: s["score"])
@@ -1415,6 +1470,18 @@ def plot_backtest(trades_is, trades_oos, best):
     plt.close(fig)
 
 
+def backtest_due(max_age_hours=22):
+    """True bila sudah waktunya backtest otomatis harian (state SQLite)."""
+    raw = db_get_state("last_backtest_ts")
+    if not raw:
+        return True
+    try:
+        age_h = (now_utc() - datetime.fromisoformat(raw)).total_seconds() / 3600.0
+        return age_h > max_age_hours
+    except ValueError:
+        return True
+
+
 def run_backtest_mode():
     init_db()
     try:
@@ -1468,6 +1535,7 @@ def run_backtest_mode():
         "oos_metrics": dict(m_oos),
     }))
     plot_backtest(best["_trades"], trades_oos, best)
+    db_set_state("last_backtest_ts", now_utc().isoformat())
     print(f"Grafik tersimpan: {BACKTEST_PNG}")
 
 
@@ -1577,6 +1645,23 @@ def run_self_check():
     check("Sampel backtest kecil terpenalti (anti-overfit grid)",
           backtest_metrics(rich)["objective"] > backtest_metrics(tiny)["objective"])
 
+    idx_c = pd.date_range(end=now_utc() - timedelta(minutes=5), periods=10,
+                          freq="5min", tz="UTC")
+    df_c = pd.DataFrame({"open": np.full(10, 1.0), "high": np.full(10, 1.0),
+                         "low": np.full(10, 1.0), "close": np.full(10, 1.0),
+                         "volume": np.full(10, 0.0)}, index=idx_c)
+    pos_all = closed_bar_positions(df_c, None)
+    pos_since = closed_bar_positions(df_c, idx_c[5].isoformat())
+    check("Catch-up: bar tertutup sejak terakhir diproses terdeteksi",
+          pos_all == list(range(10)) and pos_since == [6, 7, 8, 9])
+    df_open = pd.DataFrame({"open": np.full(10, 1.0), "high": np.full(10, 1.0),
+                            "low": np.full(10, 1.0), "close": np.full(10, 1.0),
+                            "volume": np.full(10, 0.0)},
+                           index=pd.date_range(end=now_utc() - timedelta(minutes=2),
+                                               periods=10, freq="5min", tz="UTC"))
+    check("Catch-up: bar yang masih berjalan tidak ikut (anti-repaint)",
+          closed_bar_positions(df_open, None) == list(range(9)))
+
     ok = all(results)
     print(f"SELF_CHECK: {'PASS' if ok else 'FAIL'} ({sum(results)}/{len(results)} tes lulus)")
     return ok
@@ -1598,8 +1683,10 @@ def main():
             run_check_mode()
         elif mode == "backtest":
             run_backtest_mode()
+        elif mode == "backtest_due":
+            print("yes" if backtest_due() else "no")
         else:
-            print("Usage: python botmain.py [signal|check|backtest|selfcheck]")
+            print("Usage: python botmain.py [signal|check|backtest|backtest_due|selfcheck]")
             sys.exit(2)
     except Exception as exc:
         error_handler(mode, exc)
