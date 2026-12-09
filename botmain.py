@@ -67,7 +67,15 @@ STRUCTURE_MAX_AGE = 60         # usia maksimum event struktur (bar)
 # --- Level SL/TP (kali ATR) ---
 SL_ATR_MULT = 1.5
 TP_ATR_MULTS = (1.0, 2.0, 3.0)
+TP_PROFILE_GRID = ((1.0, 2.0, 3.0),   # TP1 = 0.67R (payoff cepat)
+                   (1.5, 3.0, 4.5),   # TP1 = 1R (payoff seimbang)
+                   (2.0, 3.0, 5.0))   # TP1 = 1.33R (payoff selektif)
 ENTRY_ZONE_ATR_FRAC = 0.15
+CHOPPY_THRESHOLD_BUMP = 5.0    # ambang skor ekstra saat rezim CHOPPY
+
+# --- Jam rawan spread: rollover NY (5pm ET) & tutup pekan Jumat ---
+NO_TRADE_WINDOWS_UTC = ((21, 50, 22, 15),)   # (jam_mulai, menit, jam_selesai, menit)
+FRIDAY_LAST_ENTRY_UTC = 20
 
 # --- Money management ---
 EQUITY_USD = 10000.0
@@ -80,6 +88,7 @@ LOT_STEP = 0.01
 # --- Biaya eksekusi (backtest) ---
 SPREAD_USD = 0.35              # spread tipikal XAUUSD (USD/oz)
 SLIPPAGE_USD = 0.10            # slippage per sisi (USD/oz)
+MIN_TRADES_OBJ = 12            # sampel backtest di bawah ini dianggap noise
 
 # --- Anti-spam / anti-flip-flop ---
 COOLDOWN_MINUTES = 90          # sinyal searah ditahan
@@ -769,6 +778,19 @@ def session_of(ts):
     return "OFF_PEAK"
 
 
+def in_no_trade_window(ts):
+    """True saat spread XAUUSD rawan melebar: rollover NY 5pm ET dan
+    tutup pekan Jumat. Entry baru ditahan; posisi yang ada tetap dikelola."""
+    t = pd.Timestamp(ts)
+    minutes = t.hour * 60 + t.minute
+    if t.day_of_week == 4 and t.hour >= FRIDAY_LAST_ENTRY_UTC:
+        return True
+    for sh, sm, eh, em in NO_TRADE_WINDOWS_UTC:
+        if sh * 60 + sm <= minutes < eh * 60 + em:
+            return True
+    return False
+
+
 # ============================================================
 # MESIN KONFLUENSI (SKOR 0-100)
 # ============================================================
@@ -865,8 +887,12 @@ def evaluate_side(df_main, df_bias, bias_fast, bias_slow, meta, mode, threshold)
         return {"mode": mode, "blocked": True, "reason": "ATR_EXTREME", "score": res.get("score", 0.0)}
     if feat["atr_pct"] < ATR_PCT_HARD_MIN:
         return {"mode": mode, "blocked": True, "reason": "ATR_DEAD", "score": res.get("score", 0.0)}
+    if in_no_trade_window(df_main.index[-1]):
+        return {"mode": mode, "blocked": True, "reason": "NO_TRADE_WINDOW", "score": res.get("score", 0.0)}
     if not res["ok"]:
         return {"mode": mode, "blocked": False, "reason": res["reason"], "score": res["score"]}
+    if feat["regime"] == "CHOPPY":
+        threshold = threshold + CHOPPY_THRESHOLD_BUMP
     if res["score"] < threshold:
         return {"mode": mode, "blocked": False, "reason": "SCORE_BELOW_THRESHOLD",
                 "score": res["score"]}
@@ -1273,10 +1299,11 @@ def run_check_mode():
 # ============================================================
 # BACKTEST (SPREAD + SLIPPAGE, OUT-OF-SAMPLE, GRID PENALTI)
 # ============================================================
-def simulate(df, df_bias, sl_mult, threshold, basis_penalty):
+def simulate(df, df_bias, sl_mult, threshold, basis_penalty, tp_mults=TP_ATR_MULTS):
     """Simulasi bar-per-bar: entry close + spread/2 + slippage, TP1/2/3 parsial
     (50/30/20%), SL pindah ke BE setelah TP1. SL dieksekusi lebih dulu (konservatif).
-    Hasil dalam unit R (1R = jarak SL)."""
+    Entry ditahan pada jam rawan spread & ambang dinaikkan saat CHOPPY,
+    identik dengan gerbang sinyal live. Hasil dalam unit R (1R = jarak SL)."""
     arrs = precompute_indicators(df)
     bias = build_bias_lookup(df_bias, SCALP_BIAS_FAST, SCALP_BIAS_SLOW)
     n = len(df)
@@ -1309,8 +1336,11 @@ def simulate(df, df_bias, sl_mult, threshold, basis_penalty):
         feat = features_at(arrs, i, bias, ts)
         if feat["atr_pct"] > ATR_PCT_HARD_MAX or feat["atr_pct"] < ATR_PCT_HARD_MIN:
             continue
+        if in_no_trade_window(ts):
+            continue
+        th_eff = threshold + (CHOPPY_THRESHOLD_BUMP if feat["regime"] == "CHOPPY" else 0.0)
         res = evaluate_at(feat, session_of(ts), basis_penalty)
-        if not (res["ok"] and res["score"] >= threshold):
+        if not (res["ok"] and res["score"] >= th_eff):
             continue
         d = res["direction"]
         entry_raw = float(arrs["close"][i])
@@ -1321,7 +1351,7 @@ def simulate(df, df_bias, sl_mult, threshold, basis_penalty):
         else:
             entry = entry_raw - SPREAD_USD / 2.0 - SLIPPAGE_USD
             sl = entry + sl_mult * atr_v
-        tps = [entry + d * m * atr_v for m in TP_ATR_MULTS]
+        tps = [entry + d * m * atr_v for m in tp_mults]
         if not validate_levels(d, entry, sl, tps):
             continue
         risk_dist = abs(entry - sl)
@@ -1348,8 +1378,10 @@ def backtest_metrics(trades):
     max_dd = float(dd.max()) if dd.size else 0.0
     gross_win = float(rs[rs > 0].sum())
     gross_loss = float(-rs[rs < 0].sum())
-    pf = gross_win / (gross_loss + 1e-8)
-    objective = float(eq[-1] - 2.0 * max_dd - 0.5 * float(np.std(rs)))
+    pf = min(gross_win / max(gross_loss, 1e-8), 999.0)
+    raw_obj = float(eq[-1] - 2.0 * max_dd - 0.5 * float(np.std(rs)))
+    sample_factor = min(1.0, float(rs.size) / MIN_TRADES_OBJ)
+    objective = raw_obj * sample_factor  # sampel kecil = noise, jangan menang grid
     return {"n_trades": int(rs.size), "total_R": float(eq[-1]),
             "winrate": float((rs > 0).mean() * 100.0), "profit_factor": float(pf),
             "max_dd_R": max_dd, "std_R": float(np.std(rs)), "objective": objective}
@@ -1398,25 +1430,41 @@ def run_backtest_mode():
         return
     df_is = df_main.iloc[:split].copy()
     df_oos = df_main.iloc[split:].copy()
-    grid = [(sl, th) for sl in (1.0, 1.5, 2.0) for th in (60.0, 65.0, 70.0)]
+    grid = [(sl, th, tp)
+            for sl in (1.0, 1.5, 2.0)
+            for th in (60.0, 65.0, 70.0, 75.0)
+            for tp in TP_PROFILE_GRID]
     rows = []
-    for sl_mult, th in grid:
-        tr = simulate(df_is, df_htf, sl_mult, th, meta["basis_penalty"])
+    for sl_mult, th, tp in grid:
+        tr = simulate(df_is, df_htf, sl_mult, th, meta["basis_penalty"], tp)
         m = backtest_metrics(tr)
-        rows.append({"sl_mult": sl_mult, "threshold": th, "metrics": m, "_trades": tr})
-        print(f"IS  SL={sl_mult:.1f} ambang={th:.0f} | trade={m['n_trades']} "
+        rows.append({"sl_mult": sl_mult, "threshold": th, "tp": tp, "metrics": m, "_trades": tr})
+        print(f"IS  SL={sl_mult:.1f} ambang={th:.0f} TP={tp} | trade={m['n_trades']} "
               f"totalR={m['total_R']:.2f} WR={m['winrate']:.1f}% PF={m['profit_factor']:.2f} "
               f"MaxDD={m['max_dd_R']:.2f} objektif={m['objective']:.2f}")
     best = max(rows, key=lambda r: r["metrics"]["objective"])
-    trades_oos = simulate(df_oos, df_htf, best["sl_mult"], best["threshold"], meta["basis_penalty"])
+    half = split // 2
+    tr_h1 = simulate(df_is.iloc[:half].copy(), df_htf, best["sl_mult"], best["threshold"],
+                     meta["basis_penalty"], best["tp"])
+    tr_h2 = simulate(df_is.iloc[half:].copy(), df_htf, best["sl_mult"], best["threshold"],
+                     meta["basis_penalty"], best["tp"])
+    m_h1, m_h2 = backtest_metrics(tr_h1), backtest_metrics(tr_h2)
+    robust = m_h1["total_R"] > 0 and m_h2["total_R"] > 0
+    print(f"Robustness IS: paruh-1 totalR={m_h1['total_R']:.2f} (trade={m_h1['n_trades']}) | "
+          f"paruh-2 totalR={m_h2['total_R']:.2f} (trade={m_h2['n_trades']}) -> "
+          f"{'ROBUST' if robust else 'NOT_ROBUST'}")
+    trades_oos = simulate(df_oos, df_htf, best["sl_mult"], best["threshold"],
+                          meta["basis_penalty"], best["tp"])
     m_oos = backtest_metrics(trades_oos)
-    print(f"OOS SL={best['sl_mult']:.1f} ambang={best['threshold']:.0f} | trade={m_oos['n_trades']} "
-          f"totalR={m_oos['total_R']:.2f} WR={m_oos['winrate']:.1f}% PF={m_oos['profit_factor']:.2f} "
-          f"MaxDD={m_oos['max_dd_R']:.2f}")
+    print(f"OOS SL={best['sl_mult']:.1f} ambang={best['threshold']:.0f} TP={best['tp']} | "
+          f"trade={m_oos['n_trades']} totalR={m_oos['total_R']:.2f} WR={m_oos['winrate']:.1f}% "
+          f"PF={m_oos['profit_factor']:.2f} MaxDD={m_oos['max_dd_R']:.2f}")
     forensic_audit_log("BACKTEST", json.dumps({
         "source": meta["source"],
         "best_is": {"sl_mult": best["sl_mult"], "threshold": best["threshold"],
-                    "metrics": best["metrics"]},
+                    "tp_mults": list(best["tp"]), "metrics": best["metrics"]},
+        "robustness": {"half1_R": m_h1["total_R"], "half2_R": m_h2["total_R"],
+                       "robust": robust},
         "oos_metrics": dict(m_oos),
     }))
     plot_backtest(best["_trades"], trades_oos, best)
@@ -1515,6 +1563,19 @@ def run_self_check():
           (not cb_is_open("SELFCHECK_CB"))
           and db_get_state(cb_state_key("SELFCHECK_CB")) is None)
     db_del_state(cb_state_key("SELFCHECK_CB"))
+
+    win = [pd.Timestamp("2026-12-09 22:00:00+00:00"),   # Rabu rollover -> tolak
+           pd.Timestamp("2026-12-11 20:30:00+00:00"),   # Jumat >= 20:00 -> tolak
+           pd.Timestamp("2026-12-09 12:00:00+00:00"),   # Rabu overlap -> boleh
+           pd.Timestamp("2026-12-11 19:00:00+00:00")]   # Jumat < 20:00 -> boleh
+    check("Jam rawan spread (rollover & Jumat malam) ditolak",
+          in_no_trade_window(win[0]) and in_no_trade_window(win[1])
+          and not in_no_trade_window(win[2]) and not in_no_trade_window(win[3]))
+
+    rich = [{"r": 1.0} for _ in range(MIN_TRADES_OBJ)]
+    tiny = [{"r": 1.0}]
+    check("Sampel backtest kecil terpenalti (anti-overfit grid)",
+          backtest_metrics(rich)["objective"] > backtest_metrics(tiny)["objective"])
 
     ok = all(results)
     print(f"SELF_CHECK: {'PASS' if ok else 'FAIL'} ({sum(results)}/{len(results)} tes lulus)")
