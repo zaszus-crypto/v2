@@ -10,6 +10,7 @@
 # sistem mengembalikan DATA_UNAVAILABLE tanpa notifikasi spam.
 # ============================================================
 
+import io
 import json
 import logging
 import math
@@ -110,8 +111,10 @@ SWING_BIAS_SLOW = 200          # EMA 50/200 pada 1h
 SOURCE_CHAIN = [
     {"name": "YAHOO_XAUUSD_SPOT", "kind": "yahoo", "yahoo_symbol": "XAUUSD=X",
      "basis_penalty": 0.0, "calib": None},
-    {"name": "BINANCE_PAXGUSDT", "kind": "binance", "pair": "PAXGUSDT",
+    {"name": "COINBASE_PAXGUSD", "kind": "coinbase", "pair": "PAXG-USD",
      "basis_penalty": 5.0, "calib": "yahoo_spot_ratio"},
+    {"name": "STOOQ_XAUUSD", "kind": "stooq", "stooq_symbol": "xauusd",
+     "basis_penalty": 2.0, "calib": None},
     {"name": "YAHOO_GC_FUTURES", "kind": "yahoo", "yahoo_symbol": "GC=F",
      "basis_penalty": 8.0, "calib": "yahoo_spot_ratio"},
 ]
@@ -151,14 +154,36 @@ def forensic_audit_log(event, details=""):
     print(f"[AUDIT] {line}")
 
 
-def http_get_json(url, timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES):
+HTTP_SESSION = requests.Session()
+HTTP_SESSION.headers.update({
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+})
+_yahoo_warmed_up = False
+
+
+def yahoo_warmup():
+    """Ambil cookie Yahoo sekali di awal; tanpa ini Yahoo sering membalas
+    404 generik 'symbol may be delisted' pada IP datacenter (GitHub Actions)."""
+    global _yahoo_warmed_up
+    if _yahoo_warmed_up:
+        return
+    for url in ("https://fc.yahoo.com", "https://finance.yahoo.com"):
+        try:
+            HTTP_SESSION.get(url, timeout=HTTP_TIMEOUT)
+        except Exception as exc:
+            logging.info("Yahoo warmup %s gagal (dilanjutkan): %s", url, exc)
+    _yahoo_warmed_up = True
+
+
+def http_get_json(url, timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES, session=None):
+    getter = (session or HTTP_SESSION).get  # sesi berheaders browser untuk semua sumber
     last_err = None
     for attempt in range(retries):
         try:
-            resp = requests.get(
-                url, timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; xauusd-signal-bot/1.0)"},
-            )
+            resp = getter(url, timeout=timeout)
             if resp.status_code == 200:
                 return resp.json()
             last_err = f"HTTP {resp.status_code}: {resp.text[:150]}"
@@ -205,43 +230,77 @@ def is_data_stale(df, max_min=DATA_STALE_MAX_MIN):
 # SUMBER DATA & FAILOVER
 # ============================================================
 def fetch_yahoo_ohlcv(yahoo_symbol, interval, rng):
-    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
-           f"?interval={interval}&range={rng}")
-    js = http_get_json(url)
-    result = ((js or {}).get("chart") or {}).get("result") or []
-    if not result:
-        raise RuntimeError(f"Yahoo tidak mengembalikan hasil untuk {yahoo_symbol}")
-    res = result[0]
-    stamps = res.get("timestamp") or []
-    quote = ((res.get("indicators") or {}).get("quote") or [{}])[0]
-    if not stamps:
-        raise RuntimeError(f"Yahoo timestamp kosong untuk {yahoo_symbol}")
-    idx = pd.to_datetime(stamps, unit="s", utc=True)
-    df = pd.DataFrame({
-        "open": quote.get("open"),
-        "high": quote.get("high"),
-        "low": quote.get("low"),
-        "close": quote.get("close"),
-        "volume": quote.get("volume"),
-    }, index=idx)
-    spot = (res.get("meta") or {}).get("regularMarketPrice")
-    return df, (float(spot) if spot else None)
+    """Chart API Yahoo dengan cookie warm-up dan failover host query1/query2."""
+    yahoo_warmup()
+    last_err = None
+    for host in ("query1", "query2"):
+        url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
+               f"?interval={interval}&range={rng}")
+        try:
+            js = http_get_json(url, retries=2)
+            result = ((js or {}).get("chart") or {}).get("result") or []
+            if not result:
+                raise RuntimeError(f"Yahoo tidak mengembalikan hasil untuk {yahoo_symbol}")
+            res = result[0]
+            stamps = res.get("timestamp") or []
+            quote = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+            if not stamps:
+                raise RuntimeError(f"Yahoo timestamp kosong untuk {yahoo_symbol}")
+            idx = pd.to_datetime(stamps, unit="s", utc=True)
+            df = pd.DataFrame({
+                "open": quote.get("open"),
+                "high": quote.get("high"),
+                "low": quote.get("low"),
+                "close": quote.get("close"),
+                "volume": quote.get("volume"),
+            }, index=idx)
+            spot = (res.get("meta") or {}).get("regularMarketPrice")
+            return df, (float(spot) if spot else None)
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Yahoo {yahoo_symbol} gagal (query1+query2): {last_err}")
 
 
-def fetch_binance_ohlcv(pair, interval, limit):
-    url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval={interval}&limit={limit}"
+def fetch_coinbase_ohlcv(pair, granularity_seconds, candles):
+    """Candle publik Coinbase Exchange (tanpa key, ramah IP AS/GitHub).
+    Respons: list [time, low, high, open, close, volume], terbaru lebih dulu."""
+    url = (f"https://api.exchange.coinbase.com/products/{pair}/candles"
+           f"?granularity={granularity_seconds}")
     js = http_get_json(url)
-    if not isinstance(js, list) or not js:
-        raise RuntimeError(f"Binance tidak mengembalikan klines untuk {pair}")
-    idx = pd.to_datetime([int(k[0]) for k in js], unit="ms", utc=True)
+    if not isinstance(js, list) or len(js) < candles // 2:
+        raise RuntimeError(f"Coinbase candle terlalu sedikit untuk {pair}: {len(js) if isinstance(js, list) else 0}")
+    js_sorted = sorted(js, key=lambda k: int(k[0]))  # urut waktu naik
+    idx = pd.to_datetime([int(k[0]) for k in js_sorted], unit="s", utc=True)
     df = pd.DataFrame({
-        "open": [float(k[1]) for k in js],
-        "high": [float(k[2]) for k in js],
-        "low": [float(k[3]) for k in js],
-        "close": [float(k[4]) for k in js],
-        "volume": [float(k[5]) for k in js],
+        "open": [float(k[3]) for k in js_sorted],
+        "high": [float(k[2]) for k in js_sorted],
+        "low": [float(k[1]) for k in js_sorted],
+        "close": [float(k[4]) for k in js_sorted],
+        "volume": [float(k[5]) for k in js_sorted],
     }, index=idx)
     return df, None
+
+
+def fetch_stooq_ohlcv(stooq_symbol, interval_min):
+    """CSV intraday gratis Stooq (i=5 atau i=60). Volume bisa 0; feed spot XAUUSD."""
+    url = f"https://stooq.com/q/d/l/?s={stooq_symbol}&i={interval_min}"
+    resp = (HTTP_SESSION).get(url, timeout=HTTP_TIMEOUT)
+    if resp.status_code != 200 or not resp.text.strip():
+        raise RuntimeError(f"Stooq HTTP {resp.status_code}")
+    df = pd.read_csv(io.StringIO(resp.text))
+    cols = {c.lower(): c for c in df.columns}
+    needed = ("date", "time", "open", "high", "low", "close")
+    if any(c not in cols for c in needed):
+        raise RuntimeError(f"Stooq kolom tak lengkap: {list(df.columns)}")
+    ts = pd.to_datetime(df[cols["date"]].astype(str) + " " + df[cols["time"]].astype(str), utc=True)
+    out = pd.DataFrame({
+        "open": pd.to_numeric(df[cols["open"]], errors="coerce"),
+        "high": pd.to_numeric(df[cols["high"]], errors="coerce"),
+        "low": pd.to_numeric(df[cols["low"]], errors="coerce"),
+        "close": pd.to_numeric(df[cols["close"]], errors="coerce"),
+        "volume": pd.to_numeric(df[cols["volume"]], errors="coerce") if "volume" in cols else np.nan,
+    }, index=ts)
+    return out, None
 
 
 def fetch_market_data(mode="live"):
@@ -252,13 +311,18 @@ def fetch_market_data(mode="live"):
         main_iv, main_rng, htf_iv, htf_rng = "5m", "30d", "1h", "90d"
     for src in SOURCE_CHAIN:
         try:
-            if src["kind"] == "yahoo":
-                df_main, ref = fetch_yahoo_ohlcv(src["yahoo_symbol"], main_iv, main_rng)
+            kind = src["kind"]
+            if kind == "yahoo":
+                df_main, _ = fetch_yahoo_ohlcv(src["yahoo_symbol"], main_iv, main_rng)
                 df_htf, _ = fetch_yahoo_ohlcv(src["yahoo_symbol"], htf_iv, htf_rng)
+            elif kind == "coinbase":
+                df_main, _ = fetch_coinbase_ohlcv(src["pair"], 300, 300)
+                df_htf, _ = fetch_coinbase_ohlcv(src["pair"], 3600, 300)
+            elif kind == "stooq":
+                df_main, _ = fetch_stooq_ohlcv(src["stooq_symbol"], 5)
+                df_htf, _ = fetch_stooq_ohlcv(src["stooq_symbol"], 60)
             else:
-                df_main, _ = fetch_binance_ohlcv(src["pair"], main_iv, 1000)
-                df_htf, _ = fetch_binance_ohlcv(src["pair"], htf_iv, 1000)
-                ref = None
+                raise RuntimeError(f"kind sumber tidak dikenal: {kind}")
             df_main = normalize_ohlcv(df_main, src["name"])
             df_htf = normalize_ohlcv(df_htf, src["name"] + "_HTF")
             if len(df_main) < MIN_BARS_MAIN or len(df_htf) < MIN_BARS_HTF:
