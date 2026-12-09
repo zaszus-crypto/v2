@@ -1271,7 +1271,7 @@ def main():
         elif mode == "backtest":
             run_backtest_mode()
         else:
-            print("Usage: python bot.py [signal|check|backtest|selfcheck]")
+            print("Usage: python botmain.py [signal|check|backtest|selfcheck]")
             sys.exit(2)
     except Exception as exc:
         error_handler(mode, exc)
