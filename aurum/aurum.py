@@ -54,6 +54,10 @@ from botmain import (  # noqa: E402  lapisan data & util teruji
     precompute_indicators,
     send_discord,
     send_telegram,
+    fetch_news_events,
+    news_block_reason,
+    NEWS_CB_MAX_FAILS,
+    NEWS_CB_SKIP_DAYS,
 )
 
 # ============================================================
@@ -354,6 +358,36 @@ def get_last_signal():
         con.close()
 
 
+
+
+def aurum_news_reason(bar_ts, run_ts):
+    """Alasan blok berita ('' = aman). Fail-open + circuit breaker di
+    state AURUM sendiri (tidak menyentuh DB bot utama)."""
+    try:
+        open_until = db_get_state("news_gate_open_until", "")
+        if open_until:
+            if pd.Timestamp(open_until) > pd.Timestamp(run_ts):
+                return ""
+            db_set_state("news_gate_open_until", "")
+        events = fetch_news_events()
+        db_set_state("news_gate_fails", "0")
+        return (news_block_reason(bar_ts, events)
+                or news_block_reason(run_ts, events))
+    except Exception as exc:
+        fails = 0
+        try:
+            fails = int(db_get_state("news_gate_fails", "0") or 0) + 1
+            db_set_state("news_gate_fails", str(fails))
+            if fails >= NEWS_CB_MAX_FAILS:
+                db_set_state(
+                    "news_gate_open_until",
+                    (pd.Timestamp(run_ts) + pd.Timedelta(days=NEWS_CB_SKIP_DAYS)).isoformat())
+        except Exception:
+            pass
+        au_log("NEWS_GATE_FAIL_OPEN",
+               "feed berita gagal: %s | gagal ke-%d" % (exc, fails))
+        return ""
+
 def passes_gates(direction):
     last = get_last_signal()
     if last is None:
@@ -499,7 +533,10 @@ def run_signal_mode():
 
     best = max(candidates, key=lambda s: s["ev"])
     best["data_source"] = meta["source"]
+    news_reason = aurum_news_reason(best["ts"], now_utc())
     allowed, gate = passes_gates(best["direction"])
+    if allowed and news_reason:
+        allowed, gate = False, news_reason
     if not allowed:
         record_no_signal(best["mode"], best["ev"], gate)
         db_set_state("last_summary", json.dumps({
@@ -695,6 +732,20 @@ def run_self_check():
     lots = [compute_lot(2650.0, 2650.0 - x) for x in (5.0, 15.0, 30.0, 100.0)]
     check("Lot kelipatan 0.01 dan >= 0.01",
           all(abs(x / 0.01 - round(x / 0.01)) < 1e-6 and x >= MIN_LOT for x in lots))
+
+    # --- News gate (murni, tanpa jaringan) ---
+    evs = [
+        {"title": "Nonfarm Payrolls", "country": "USD", "impact": "High",
+         "date": "2026-01-02T13:30:00+00:00"},
+        {"title": "CPI Jerman", "country": "EUR", "impact": "High",
+         "date": "2026-01-02T09:00:00+00:00"},
+    ]
+    check("News gate: 10 menit sebelum NFP USD High -> blok",
+          news_block_reason(pd.Timestamp("2026-01-02T13:20:00+00:00"), evs)
+          .startswith("NEWS_WINDOW"))
+    check("News gate: 2 jam setelah NFP lolos; EUR High diabaikan",
+          news_block_reason(pd.Timestamp("2026-01-02T15:30:00+00:00"), evs) == ""
+          and news_block_reason(pd.Timestamp("2026-01-02T09:00:00+00:00"), evs) == "")
 
     ok = all(results)
     print(f"AURUM SELF_CHECK: {'PASS' if ok else 'FAIL'} ({sum(results)}/{len(results)} tes lulus)")

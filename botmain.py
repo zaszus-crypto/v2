@@ -1073,6 +1073,77 @@ def get_top_rejection_reason(hours=24):
         con.close()
 
 
+# ============================================================
+# NEWS GATE (kalender ForexFactory — fail-open + circuit breaker)
+# ============================================================
+NEWS_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+NEWS_WINDOW_MIN = 45          # blok +/- 45 menit dari event High USD
+NEWS_CB_MAX_FAILS = 12        # gagal beruntun sebelum gate dibuka paksa
+NEWS_CB_SKIP_DAYS = 7         # lama circuit breaker terbuka (fail-open)
+
+
+def news_block_reason(now_ts, events):
+    """MURNI (tanpa jaringan, bisa di-selfcheck): kembalikan alasan blok
+    bila now_ts dalam +/- NEWS_WINDOW_MIN menit dari event High USD;
+    '' bila aman."""
+    for ev in (events or []):
+        try:
+            if str(ev.get("country", "")).upper() != "USD":
+                continue
+            if str(ev.get("impact", "")).strip().lower() != "high":
+                continue
+            raw = ev.get("date")
+            if not raw:
+                continue
+            t = pd.Timestamp(raw)
+            if t.tzinfo is None:
+                t = t.tz_localize("UTC")
+            else:
+                t = t.tz_convert("UTC")
+            delta_min = abs((pd.Timestamp(now_ts) - t).total_seconds()) / 60.0
+            if delta_min <= NEWS_WINDOW_MIN:
+                return "NEWS_WINDOW(%s @ %sZ)" % (
+                    str(ev.get("title", "?"))[:40], t.strftime("%m-%d %H:%M"))
+        except Exception:
+            continue
+    return ""
+
+
+def fetch_news_events():
+    """Ambil kalender ekonomi minggu ini. Raise bila gagal — pemanggil
+    yang memutuskan fail-open, agar mudah diuji."""
+    resp = HTTP_SESSION.get(NEWS_FEED_URL, timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def news_events_safe(now_ts):
+    """(events, cb_open) — TIDAK PERNAH raise. Feed mati beruntun >=
+    NEWS_CB_MAX_FAILS kali -> circuit breaker 7 hari, gate fail-open."""
+    try:
+        open_until = db_get_state("news_gate_open_until", "")
+        if open_until:
+            if pd.Timestamp(open_until) > pd.Timestamp(now_ts):
+                return [], True
+            db_del_state("news_gate_open_until")
+        events = fetch_news_events()
+        db_set_state("news_gate_fails", "0")
+        return events, False
+    except Exception as exc:
+        fails = 0
+        try:
+            fails = int(db_get_state("news_gate_fails", "0") or 0) + 1
+            db_set_state("news_gate_fails", str(fails))
+            if fails >= NEWS_CB_MAX_FAILS:
+                db_set_state(
+                    "news_gate_open_until",
+                    (pd.Timestamp(now_ts) + pd.Timedelta(days=NEWS_CB_SKIP_DAYS)).isoformat())
+        except Exception:
+            pass
+        forensic_audit_log("NEWS_GATE_FAIL_OPEN",
+                           "feed berita gagal: %s | gagal ke-%d" % (exc, fails))
+        return [], False
+
 def passes_trading_gates(sig):
     last = get_last_signal()
     if last is None:
@@ -1251,7 +1322,14 @@ def run_signal_mode():
 
     if signals:
         best = max(signals, key=lambda s: s["score"])
+        news_events, news_cb_open = news_events_safe(run_ts)
+        news_reason = ""
+        if not news_cb_open:
+            news_reason = (news_block_reason(best["ts"], news_events)
+                           or news_block_reason(run_ts, news_events))
         allowed, gate_reason = passes_trading_gates(best)
+        if allowed and news_reason:
+            allowed, gate_reason = False, news_reason
         if allowed:
             send_and_record(best, run_ts)
             return
@@ -1661,6 +1739,26 @@ def run_self_check():
                                                periods=10, freq="5min", tz="UTC"))
     check("Catch-up: bar yang masih berjalan tidak ikut (anti-repaint)",
           closed_bar_positions(df_open, None) == list(range(9)))
+
+    # --- News gate (murni, tanpa jaringan) ---
+    evs = [
+        {"title": "Nonfarm Payrolls", "country": "USD", "impact": "High",
+         "date": "2026-01-02T13:30:00+00:00"},
+        {"title": "CPI Jerman", "country": "EUR", "impact": "High",
+         "date": "2026-01-02T09:00:00+00:00"},
+        {"title": "Retail Sales", "country": "USD", "impact": "Low",
+         "date": "2026-01-02T14:00:00+00:00"},
+    ]
+    check("News gate: 10 menit sebelum NFP USD High -> blok",
+          news_block_reason(pd.Timestamp("2026-01-02T13:20:00+00:00"), evs)
+          .startswith("NEWS_WINDOW"))
+    check("News gate: 2 jam setelah NFP -> lolos",
+          news_block_reason(pd.Timestamp("2026-01-02T15:30:00+00:00"), evs) == "")
+    check("News gate: event EUR High & impact Low -> diabaikan",
+          news_block_reason(pd.Timestamp("2026-01-02T09:00:00+00:00"), evs) == ""
+          and news_block_reason(pd.Timestamp("2026-01-02T14:00:00+00:00"), evs) == "")
+    check("News gate: events None -> lolos",
+          news_block_reason(pd.Timestamp("2026-01-02T13:30:00+00:00"), None) == "")
 
     ok = all(results)
     print(f"SELF_CHECK: {'PASS' if ok else 'FAIL'} ({sum(results)}/{len(results)} tes lulus)")

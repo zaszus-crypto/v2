@@ -40,6 +40,16 @@ Yang perlu Anda lakukan kalau alarm berbunyi:
 - Jadwal cron memakai menit tidak bulat (:23/:53/:41/:37) karena menit bulat
   dan cron cepat (*/5, */10) terbukti sering dibuang penjadwal GitHub.
 
+## Gerbang berita & CI
+
+- Sinyal tidak dikirim dalam +/- 45 menit dari berita berdampak tinggi USD
+  (kalender ForexFactory mingguan). Kalau feed kalender mati, bot tetap jalan
+  (fail-open) dan mencatat peringatan di log audit; setelah 12 kegagalan
+  beruntun, pengecekan berita diistirahatkan 7 hari.
+- Workflow `CI Tests` jalan tiap ada perubahan kode: cek sintaks semua modul,
+  unit test, dan selfcheck kedua bot. Kalau gagal, issue "CI GAGAL" dibuat
+  otomatis di repo ini dan alarm dikirim ke Telegram.
+
 ## Kejujuran matematis
 
 Angka performa (winrate, PF, MaxDD) hanya dari log backtest harian di `forensic_audit.log`

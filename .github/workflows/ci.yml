@@ -1,0 +1,69 @@
+name: CI Tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.db"
+      - "**.png"
+      - "**.log"
+      - "README.md"
+  pull_request:
+    paths-ignore:
+      - "**.db"
+      - "**.png"
+      - "**.log"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ci-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax check (py_compile semua modul)
+        run: python -m py_compile botmain.py aurum/aurum.py bot.py main.py test_all.py
+
+      - name: Unit tests (test_all.py)
+        run: python test_all.py
+
+      - name: Selfcheck deterministik botmain
+        run: python botmain.py selfcheck
+
+      - name: Selfcheck deterministik AURUM
+        run: python aurum/aurum.py selfcheck
+
+      - name: Tandai kegagalan sebagai issue + alarm Telegram
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          PESAN="CI GAGAL pada commit ${GITHUB_SHA:0:7} di $GITHUB_REPOSITORY. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          gh issue create --repo "${GITHUB_REPOSITORY}" \
+            --title "CI GAGAL pada commit ${GITHUB_SHA:0:7}" \
+            --body "$PESAN" \
+            || echo "Issue gagal dibuat (abaikan)."
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=$PESAN" > /dev/null \
+              || echo "Telegram alarm gagal (abaikan)."
+          fi
