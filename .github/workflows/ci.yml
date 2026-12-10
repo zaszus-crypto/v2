@@ -49,21 +49,29 @@ jobs:
       - name: Selfcheck deterministik AURUM
         run: python aurum/aurum.py selfcheck
 
-      - name: Tandai kegagalan sebagai issue + alarm Telegram
+      - name: Diagnosa kegagalan (langkah + log) -> issue + Telegram
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          STEPS_JSON: ${{ toJSON(steps) }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          PESAN="CI GAGAL pada commit ${GITHUB_SHA:0:7} di $GITHUB_REPOSITORY. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          GAGAL_STEP=$(printf '%s' "$STEPS_JSON" | python3 -c "import json,sys;d=json.load(sys.stdin);g=[v.get('name',k) for k,v in d.items() if v.get('conclusion') not in (None,'success','skipped')];print('; '.join(g) if g else 'tidak-diketahui')")
+          mkdir -p /tmp/cilog && cd /tmp/cilog
+          for i in 1 2 3 4 5 6; do
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/logs" > logs.zip 2>/dev/null && break || sleep 5
+          done
+          unzip -o -q logs.zip 2>/dev/null || true
+          EKSEKUSI="$(grep -rh -E 'Traceback|Error|error:|FAILED|FAIL:|\[FAIL\]|ModuleNotFound|AssertionError' --include='*.txt' . 2>/dev/null | head -40 || true)"
+          BODY=$(printf 'Langkah gagal: %s\n\nPotongan log:\n```\n%s\n```\n\nRun: %s/%s/actions/runs/%s\n' "$GAGAL_STEP" "$EKSEKUSI" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
           gh issue create --repo "${GITHUB_REPOSITORY}" \
-            --title "CI GAGAL pada commit ${GITHUB_SHA:0:7}" \
-            --body "$PESAN" \
+            --title "CI GAGAL [${GAGAL_STEP}] commit ${GITHUB_SHA:0:7}" \
+            --body "$BODY" \
             || echo "Issue gagal dibuat (abaikan)."
           if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
             curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-              --data-urlencode "text=$PESAN" > /dev/null \
+              --data-urlencode "text=$BODY" > /dev/null \
               || echo "Telegram alarm gagal (abaikan)."
           fi
