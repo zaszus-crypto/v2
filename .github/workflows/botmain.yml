@@ -2,7 +2,7 @@ name: XAUUSD Signal Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # UTC
+    - cron: "23,53 * * * *"   # UTC per jam, menit tidak bulat (anti dibuang scheduler)
   workflow_dispatch:
   pull_request:
     branches: [main]

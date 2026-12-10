@@ -2,7 +2,7 @@ name: XAUUSD Quantitative Signal Bot
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '29 * * * *'   # UTC per jam, menit tidak bulat (anti dibuang scheduler)
   workflow_dispatch:
     inputs:
       run_mode:

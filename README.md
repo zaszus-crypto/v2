@@ -1,1 +1,39 @@
-# v2
+# v2 — Bot Sinyal XAUUSD (GitHub Actions)
+
+Repo ini berisi beberapa bot sinyal XAUUSD yang jalan otomatis di GitHub Actions.
+Tidak perlu klik apa pun; semua jalan terjadwal dan mengirim sinyal ke Telegram.
+
+## Daftar bot
+
+| Bot | File | Workflow | Jadwal | State |
+|---|---|---|---|---|
+| XAUUSD Signal Bot | `botmain.py` | `botmain.yml` | per jam :23 & :53 UTC + rantai run ~5 mnt | `trading_signals.db` (commit ke main) |
+| AURUM EV Engine | `aurum/aurum.py` | `aurum.yml` | per jam :41 UTC + rantai run ~5 mnt | `aurum_signals.db` (commit ke main) |
+| XAUUSD Quant Bot (versi lama) | `bot.py` | `bot.yml` | per jam :29 UTC | cache Actions (tidak tahan lama) |
+| Dead-Man Alert | - | `deadman.yml` | per jam :37 UTC | - |
+
+## Dead-Man Alert (alarm bot mati)
+
+Setiap jam tepat :37 UTC, workflow `Dead-Man Alert` menghitung usia commit state terakhir
+tiap bot di branch main. Kalau ada bot yang diam lebih dari 90 menit, alarm dikirim ke Telegram.
+
+Yang perlu Anda lakukan kalau alarm berbunyi:
+1. Buka tab **Actions** di repo ini.
+2. Cari workflow bot yang disebut alarm, lihat run paling atas yang merah.
+3. Tekan **Re-run** pada run gagal itu, atau tunggu jadwal jam berikutnya.
+4. Kalau gagal terus, kemungkinan sumber data (Yahoo/Swissquote) sedang down. Bot akan
+   pulih sendiri begitu data kembali.
+
+## Aturan main (jangan dilanggar)
+
+- Produksi hanya dari branch `main`. Pull request hanya untuk selfcheck, tidak mengirim sinyal.
+- State database dikomit ke `main` oleh bot (bukan oleh manusia). Jangan edit manual.
+- Sinyal hanya dikirim kalau selfcheck lolos dan data kalibrasi sehat.
+- Jadwal cron memakai menit tidak bulat (:23/:53/:41/:29/:37) karena menit bulat
+  dan cron cepat (*/5, */10) terbukti sering dibuang penjadwal GitHub.
+
+## Kejujuran matematis
+
+Angka performa (winrate, PF, MaxDD) hanya dari log backtest harian di `forensic_audit.log`
+dan `aurum_audit.log`. Belum ada bukti profit factor live yang stabil. Angka backtest
+BUKAN janji profit. Risiko per trade: bot utama 0,5% ekuitas, AURUM 0,5% ekuitas.

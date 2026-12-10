@@ -1,0 +1,98 @@
+name: Dead-Man Alert
+
+on:
+  schedule:
+    - cron: "37 * * * *"   # UTC per jam, menit tidak bulat (anti dibuang scheduler)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dead-man-alert
+  cancel-in-progress: false
+
+jobs:
+  check-staleness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cek usia commit state terakhir & alarm Telegram bila bot diam
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+          TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+          MAX_AGE_MIN = 90  # bot meng-commit state tiap run; > 90 mnt = ada yang mati
+
+          def last_commit_age_min(path):
+              url = "https://api.github.com/repos/%s/commits?path=%s&per_page=1" % (REPO, path)
+              req = urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + TOKEN,
+                  "User-Agent": "deadman-check",
+                  "Accept": "application/vnd.github+json",
+              })
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  data = json.load(resp)
+              if not data:
+                  return None
+              iso = data[0]["commit"]["committer"]["date"]
+              dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+              return (datetime.now(timezone.utc) - dt).total_seconds() / 60.0
+
+          def send_telegram(text):
+              if not TG_TOKEN or not TG_CHAT:
+                  print("Telegram tidak terkonfigurasi; alarm hanya dicetak di log.")
+                  return False
+              payload = json.dumps({
+                  "chat_id": TG_CHAT,
+                  "text": text,
+                  "parse_mode": "HTML",
+              }).encode()
+              req = urllib.request.Request(
+                  "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage",
+                  data=payload, headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status == 200
+              except Exception as exc:
+                  print("Gagal kirim Telegram: %s" % exc)
+                  return False
+
+          checks = [
+              ("trading_signals.db", "XAUUSD Signal Bot (botmain)"),
+              ("aurum_signals.db", "AURUM Signal Bot"),
+          ]
+          alerts = []
+          for path, label in checks:
+              try:
+                  age = last_commit_age_min(path)
+              except Exception as exc:
+                  alerts.append("- %s: GAGAL CEK (%s)" % (label, exc))
+                  continue
+              if age is None:
+                  alerts.append("- %s: belum pernah commit state" % label)
+              elif age > MAX_AGE_MIN:
+                  alerts.append("- %s: diam %.0f menit (ambang %d mnt)" % (label, age, MAX_AGE_MIN))
+
+          now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          if alerts:
+              msg = ("DEAD-MAN ALERT (" + now_utc + ")\n\n"
+                     + "\n".join(alerts)
+                     + "\n\nBot tidak meng-commit state lebih dari %d menit." % MAX_AGE_MIN
+                     + " Cek tab GitHub Actions, lalu jalankan ulang workflow yang gagal.")
+              ok = send_telegram(msg)
+              print("ALERT:\n" + "\n".join(alerts) + " | telegram_ok: %s" % ok)
+              if not ok:
+                  raise SystemExit(1)
+          else:
+              print("OK (%s): semua bot masih meng-commit state < %d menit." % (now_utc, MAX_AGE_MIN))
+          PY

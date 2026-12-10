@@ -2,7 +2,7 @@ name: AURUM Signal Bot
 
 on:
   schedule:
-    - cron: "1-56/5 * * * *"   # UTC, digeser +1 menit dari bot utama
+    - cron: "41 * * * *"   # UTC per jam, menit tidak bulat (anti dibuang scheduler)
   workflow_dispatch:
   pull_request:
     branches: [main]
