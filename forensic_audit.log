@@ -18,3 +18,10 @@
 2026-12-09 05:34 UTC | CALIB_OK | YAHOO_GC_FUTURES anchor=SWISSQUOTE_XAUUSD mult=0.99550
 2026-12-09 05:34 UTC | DATA_OK | YAHOO_GC_FUTURES [backtest] bars=6407 mult=0.99550 calib=OK/SWISSQUOTE_XAUUSD last=3770.18
 2026-12-09 05:34 UTC | BACKTEST | {"source": "YAHOO_GC_FUTURES", "best_is": {"sl_mult": 2.0, "threshold": 65.0, "tp_mults": [2.0, 3.0, 5.0], "metrics": {"n_trades": 7, "total_R": 6.349999991692779, "winrate": 100.0, "profit_factor": 999.0, "max_dd_R": 0.0, "std_R": 0.4701280755464256, "objective": 3.5670459731197472}}, "robustness": {"half1_R": 6.349999991692779, "half2_R": -1.6500000044274177, "robust": false}, "oos_metrics": {"n_trades": 7, "total_R": 1.8499999941801288, "winrate": 57.14285714285714, "profit_factor": 1.6166666647267096, "max_dd_R": 1.50000000081384, "std_R": 1.1382048156333298, "objective": -1.0028097422374596}}
+2026-12-10 15:58 UTC | CIRCUIT_BREAKER_OPEN | SELFCHECK_CB: 12 gagal beruntun -> dilewati 24 jam
+2026-12-10 15:58 UTC | CALIB_OK | YAHOO_GC_FUTURES anchor=SWISSQUOTE_XAUUSD mult=0.98999
+2026-12-10 15:58 UTC | DATA_OK | YAHOO_GC_FUTURES [live] bars=1029 mult=0.98999 calib=OK/SWISSQUOTE_XAUUSD last=3735.11
+2026-12-10 15:58 UTC | CATCHUP_SCAN | 36 bar tertinggal dievaluasi ulang (terakhir diproses 2026-12-09T05:24:36+00:00)
+2026-12-10 15:58 UTC | CALIB_OK | YAHOO_GC_FUTURES anchor=SWISSQUOTE_XAUUSD mult=0.98998
+2026-12-10 15:58 UTC | DATA_OK | YAHOO_GC_FUTURES [backtest] bars=6579 mult=0.98998 calib=OK/SWISSQUOTE_XAUUSD last=3735.68
+2026-12-10 15:58 UTC | BACKTEST | {"source": "YAHOO_GC_FUTURES", "best_is": {"sl_mult": 1.0, "threshold": 75.0, "tp_mults": [2.0, 3.0, 5.0], "metrics": {"n_trades": 1, "total_R": 2.899999994575379, "winrate": 100.0, "profit_factor": 999.0, "max_dd_R": 0.0, "std_R": 0.0, "objective": 0.2416666662146149}}, "robustness": {"half1_R": 2.899999994575379, "half2_R": -1.100000007504999, "robust": false}, "oos_metrics": {"n_trades": 1, "total_R": 0.99999999774813, "winrate": 100.0, "profit_factor": 999.0, "max_dd_R": 0.0, "std_R": 0.0, "objective": 0.0833333331456775}}
