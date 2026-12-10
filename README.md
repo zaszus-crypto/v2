@@ -1,16 +1,22 @@
 # v2 — Bot Sinyal XAUUSD (GitHub Actions)
 
-Repo ini berisi beberapa bot sinyal XAUUSD yang jalan otomatis di GitHub Actions.
+Repo ini berisi bot sinyal XAUUSD yang jalan otomatis di GitHub Actions.
 Tidak perlu klik apa pun; semua jalan terjadwal dan mengirim sinyal ke Telegram.
 
 ## Daftar bot
 
-| Bot | File | Workflow | Jadwal | State |
-|---|---|---|---|---|
-| XAUUSD Signal Bot | `botmain.py` | `botmain.yml` | per jam :23 & :53 UTC + rantai run ~5 mnt | `trading_signals.db` (commit ke main) |
-| AURUM EV Engine | `aurum/aurum.py` | `aurum.yml` | per jam :41 UTC + rantai run ~5 mnt | `aurum_signals.db` (commit ke main) |
-| XAUUSD Quant Bot (versi lama) | `bot.py` | `bot.yml` | per jam :29 UTC | cache Actions (tidak tahan lama) |
-| Dead-Man Alert | - | `deadman.yml` | per jam :37 UTC | - |
+| Bot | File | Workflow | Jadwal | State | Status |
+|---|---|---|---|---|---|
+| XAUUSD Signal Bot | `botmain.py` | `botmain.yml` | per jam :23 & :53 UTC + rantai run ~5 mnt | `trading_signals.db` (commit ke main) | AKTIF |
+| AURUM EV Engine | `aurum/aurum.py` | `aurum.yml` | per jam :41 UTC + rantai run ~5 mnt | `aurum_signals.db` (commit ke main) | AKTIF |
+| Dead-Man Alert | - | `deadman.yml` | per jam :37 UTC | - | AKTIF |
+| XAUUSD Quant Bot (versi lama) | `bot.py` | `bot.yml` | manual saja | cache Actions | NONAKTIF |
+| AGI Scanner (Gemini) | `main.py` | `main.yml` | manual saja | - | NONAKTIF |
+
+Bot versi lama (`bot.py`) dan pemindai Gemini (`main.py`) dimatikan otomatisnya pada
+10 Des 2026 karena memakai token Telegram yang sama dengan bot utama: risiko sinyal
+ganda, dan perintah /check bisa saling dimakan. Keduanya bisa dijalankan manual dari
+tab Actions, atau diaktifkan lagi dengan mengembalikan trigger jadwalnya.
 
 ## Dead-Man Alert (alarm bot mati)
 
@@ -28,8 +34,10 @@ Yang perlu Anda lakukan kalau alarm berbunyi:
 
 - Produksi hanya dari branch `main`. Pull request hanya untuk selfcheck, tidak mengirim sinyal.
 - State database dikomit ke `main` oleh bot (bukan oleh manusia). Jangan edit manual.
+- Push state sudah tahan konflik: kalau bot lain baru saja mendorong commit, bot akan
+  rebase lalu mencoba mendorong lagi, jadi state tidak hilang.
 - Sinyal hanya dikirim kalau selfcheck lolos dan data kalibrasi sehat.
-- Jadwal cron memakai menit tidak bulat (:23/:53/:41/:29/:37) karena menit bulat
+- Jadwal cron memakai menit tidak bulat (:23/:53/:41/:37) karena menit bulat
   dan cron cepat (*/5, */10) terbukti sering dibuang penjadwal GitHub.
 
 ## Kejujuran matematis

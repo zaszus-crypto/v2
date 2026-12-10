@@ -1,8 +1,10 @@
 name: XAUUSD Quantitative Signal Bot
 
+# NONAKTIF otomatis (2026-12-10): bot.py duplikat fungsi botmain.py dengan token
+# Telegram yang sama (sinyal ganda) dan ikut membaca getUpdates sehingga
+# perintah /check bisa saling dimakan dengan bot utama.
+# Bisa dijalankan manual dari tab Actions bila ingin dicoba kembali.
 on:
-  schedule:
-    - cron: '29 * * * *'   # UTC per jam, menit tidak bulat (anti dibuang scheduler)
   workflow_dispatch:
     inputs:
       run_mode:

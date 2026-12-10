@@ -71,7 +71,12 @@ jobs:
             echo "Tidak ada perubahan state."
           else
             git commit -m "chore(aurum): update state $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            git push
+            if ! git push; then
+              # Bot lain (botmain) mungkin baru saja mendorong commit; rebase lalu
+              # coba lagi agar state run ini tidak hilang karena konflik antar-workflow.
+              git pull --rebase origin main || git rebase --abort || true
+              git push || echo "::warning::Push state gagal; state run ini belum tersimpan."
+            fi
           fi
 
       - name: Selalu-on — rantai run berikutnya (cron sebagai cadangan)

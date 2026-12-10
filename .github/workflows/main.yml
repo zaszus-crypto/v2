@@ -1,10 +1,9 @@
 name: XAUUSD AGI
 
+# NONAKTIF otomatis (2026-12-10): memakai token Telegram yang sama dengan bot
+# utama (potensi sinyal ganda) dan jalan pada TIAP push/state commit
+# (boros Actions minutes). Jalankan manual dari tab Actions bila perlu scan Gemini.
 on:
-  push:
-    branches: [main, master]
-  schedule:
-    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 jobs:
