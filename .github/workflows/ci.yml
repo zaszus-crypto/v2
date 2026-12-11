@@ -17,6 +17,7 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: read
 
 concurrency:
   group: ci-tests-${{ github.ref }}
@@ -49,7 +50,7 @@ jobs:
       - name: Selfcheck deterministik AURUM
         run: python aurum/aurum.py selfcheck
 
-      - name: Diagnosa kegagalan (langkah + log) -> issue + Telegram
+      - name: Diagnosa kegagalan (log langkah gagal) -> issue + Telegram
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,14 +58,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          GAGAL_STEP=$(printf '%s' "$STEPS_JSON" | python3 -c "import json,sys;d=json.load(sys.stdin);g=[v.get('name',k) for k,v in d.items() if v.get('conclusion') not in (None,'success','skipped')];print('; '.join(g) if g else 'tidak-diketahui')")
-          mkdir -p /tmp/cilog && cd /tmp/cilog
-          for i in 1 2 3 4 5 6; do
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/logs" > logs.zip 2>/dev/null && break || sleep 5
-          done
-          unzip -o -q logs.zip 2>/dev/null || true
-          EKSEKUSI="$(grep -rh -E 'Traceback|Error|error:|FAILED|FAIL:|\[FAIL\]|ModuleNotFound|AssertionError' --include='*.txt' . 2>/dev/null | head -40 || true)"
-          BODY=$(printf 'Langkah gagal: %s\n\nPotongan log:\n```\n%s\n```\n\nRun: %s/%s/actions/runs/%s\n' "$GAGAL_STEP" "$EKSEKUSI" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          GAGAL_STEP=$(printf '%s' "$STEPS_JSON" | python3 -c "import json,sys;d=json.load(sys.stdin);g=[v.get('name',k)+'='+str(v.get('conclusion')) for k,v in d.items() if v.get('conclusion') not in (None,'success','skipped')];print('; '.join(g) if g else 'tidak-diketahui')")
+          echo "Langkah gagal: $GAGAL_STEP"
+          gh run view "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --log-failed > /tmp/failed_log.txt 2>&1 \
+            || echo "gh run view gagal." > /tmp/failed_log.txt
+          EKSEKUSI="$(grep -v -E '^\s*$' /tmp/failed_log.txt | tail -50 || true)"
+          BODY=$(printf 'Langkah gagal: %s\n\nLog langkah gagal (50 baris terakhir):\n```\n%s\n```\n\nRun: %s/%s/actions/runs/%s\n' "$GAGAL_STEP" "$EKSEKUSI" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
           gh issue create --repo "${GITHUB_REPOSITORY}" \
             --title "CI GAGAL [${GAGAL_STEP}] commit ${GITHUB_SHA:0:7}" \
             --body "$BODY" \
@@ -72,6 +71,6 @@ jobs:
           if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
             curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-              --data-urlencode "text=$BODY" > /dev/null \
+              --data-urlencode "text=${BODY:0:3500}" > /dev/null \
               || echo "Telegram alarm gagal (abaikan)."
           fi
