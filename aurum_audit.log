@@ -64,3 +64,6 @@
 2026-12-29 02:36 UTC | CATCHUP_SCAN | 36 bar tertinggal dievaluasi ulang
 2026-12-29 02:36 UTC | BACKTEST | mulai | sumber=YAHOO_GC_FUTURES bar=6331
 2026-12-29 02:36 UTC | BACKTEST_RESULT | {"all": {"n": 504, "total_R": -51.27634697336767, "winrate": 38.69047619047619, "pf": 0.8356195024665479, "max_dd": 88.55959916957973}, "trend": {"n": 504, "total_R": -51.27634697336767, "winrate": 38.69047619047619, "pf": 0.8356195024665479, "max_dd": 88.55959916957973}, "choppy": {"n": 0, "total_R": 0.0, "winrate": 0.0, "pf": 0.0}}
+2026-12-30 00:36 UTC | CATCHUP_SCAN | 36 bar tertinggal dievaluasi ulang
+2026-12-30 00:36 UTC | BACKTEST | mulai | sumber=YAHOO_GC_FUTURES bar=6514
+2026-12-30 00:36 UTC | BACKTEST_RESULT | {"all": {"n": 485, "total_R": -30.51706953659978, "winrate": 40.20618556701031, "pf": 0.8956264286879283, "max_dd": 89.37275322317251}, "trend": {"n": 485, "total_R": -30.51706953659978, "winrate": 40.20618556701031, "pf": 0.8956264286879283, "max_dd": 89.37275322317251}, "choppy": {"n": 0, "total_R": 0.0, "winrate": 0.0, "pf": 0.0}}
